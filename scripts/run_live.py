@@ -45,6 +45,7 @@ from stocks.notifier import (
     notify_reminder,
     notify_resolved,
     notify_symbol_signals,
+    run_with_crash_alert,
 )
 from stocks.shioaji_client import ShioajiClient
 from stocks.signal_engine import evaluate_all
@@ -386,4 +387,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_with_crash_alert("run_live.py", main)

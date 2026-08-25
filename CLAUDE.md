@@ -1144,3 +1144,78 @@ is_buy_suppressed()`對`industry_code is None`的處理本來就是直接回傳F
 可接受的限制，不是bug。之後如果又有新股票同樣「查得到公司名錄産業別卻標記失敗」或
 「估值一直是0筆」，先查FinMind的`TaiwanStockInfo`的`type`是不是`"emerging"`，不用
 假設是抓取失敗或樣本數問題。
+
+## 2026-08-25：新增candlestick_pattern策略(K線組合型態)，新依賴ta-lib——pull後要
+`pip install ta-lib`+重跑`recompute_strategy_selection.py`
+
+使用者想把TA-Lib的K線組合型態接進系統當新策略，全過程走了完整的「先驗證、再設計」：
+`scripts/backtest_candlestick_patterns.py`對TA-Lib全部61種型態，逐一比對「觸發後
+5/10/20天遠期報酬」vs「隨便一天買進」的基準，篩出這批股票上真的有edge的型態(標準：
+樣本數>=30、三個天期方向一致、10天edge>=0.4%)——結果跟這個專案一貫的經驗一致，多數
+教科書型態(鎚子、吞噬、晨星/暮星、吊人、烏雲罩頂)在這批股票上完全沒有edge甚至方向
+猜反，只有4種看漲(**CDLPIERCING**刺透線/CDLXSIDEGAP3METHODS/CDL3OUTSIDE/
+CDLGAPSIDESIDEWHITE)+6種看跌(**CDL3BLACKCROWS**三烏鴉/CDLINNECK/CDLTRISTAR/
+CDLSEPARATINGLINES/CDLTHRUSTING/CDL2CROWS)通過篩選。
+
+`src/stocks/strategies/candlestick_pattern.py`：進場=4種看漲型態任一觸發，出場=
+6種看跌型態任一觸發**或**跌破停損(兩者先到者為準，不是純粹等看跌型態才賣，避免
+虧損無限擴大)。`scripts/backtest_candlestick_pattern_strategy.py`掃過停損寬度後
+採用`stop_pct=0.25`(全觀察清單10年+2026YTD兩個時間窗口一致顯示25%最好，不是常見的
+「10年贏YTD拉鋸」)；同一支腳本也驗證過「拿掉看跌型態出場、只靠停損」這個對照組——
+10年數字看起來更漂亮，但2026YTD直接由賺轉虧，證實看跌型態出場機制本身有實質價值、
+不是可以省略的裝飾，跟這個系統一貫「10年贏但今年市況轉虧就不採用」的判斷準則一致。
+
+**斷路器**：沒有加入`CIRCUIT_BREAKER_EXEMPT_STRATEGIES`，正常套用產業寬度規則——
+這支策略的進場條件不像`bullish_divergence`那樣天生跟斷路器衝突，維持預設。已加進
+`NOTIFIABLE_STRATEGIES`，會實際推播通知。
+
+**新依賴**：這支策略用`talib`(PyPI套件名稱`ta-lib`)做型態辨識，這台電腦已確認
+Windows+Python 3.13有現成的prebuilt wheel(`ta_lib-0.7.1-cp313-cp313-win_amd64.whl`)，
+不用裝C編譯工具鏈。**pull到這個commit後，另一台電腦要先跑`pip install ta-lib`
+(或`pip install -r requirements.txt`)，不然`import talib`會直接ModuleNotFoundError，
+`STRATEGY_REGISTRY`整個匯入都會失敗、不是只有這支策略壞掉**。
+
+**這個commit改了`config.json`的`strategy_params`(新增`candlestick_pattern`區塊)也
+改了`NOTIFIABLE_STRATEGIES`，照本檔案最上面的規則，pull到這個commit後要重跑一次
+`python scripts/recompute_strategy_selection.py`，讓每支股票各自算出`candlestick_
+pattern`的排除清單，不然這支策略在其他機器上會對所有股票都不設限地通知。
+
+## 2026-08-25：`run_batch.py`排程時間14:00太早，Shioaji模擬帳號當天資料還沒齊全，
+`industry_closes`近3週沒有累積任何資料——這是每台電腦各自要檢查的Windows排程設定，
+不是git能同步的東西
+
+加`candlestick_pattern`要不要豁免斷路器時，backtest需要`industry_closes`(產業寬度
+斷路器用的同業收盤價，`run_batch.py`收盤後批次寫入)歷史資料，查證發現這台電腦這張表
+是0筆——查`logs/run_batch.log`發現2026-08-07~08-25**每個交易日**排程執行都印出「今天
+沒有資料（非交易日？）」，但這些都是平日不是真的休市。根因：`run_batch.py`原本
+14:00執行(收盤13:30後30分鐘)，這時候`api.daily_quotes(date=today)`「今天」的全市場
+資料在Shioaji模擬帳號上還沒齊全，回傳空結果——不是帳號權限、也不是流量限制，直接手動
+在15:34呼叫同一天的日期就正常拿到1981檔資料，證實純粹是時間點問題。程式碼把「沒資料」
+當成「今天休市」直接乾淨結束(不是crash)，Windows工作排程器看到的是「成功」(exit code
+0)，這個問題因此完全沒被察覺。
+
+**已修正**：`scripts/setup_scheduled_tasks.ps1`裡`TWStocks-RunBatch`的排程時間
+14:00→15:40(記錄在程式碼裡，供之後重灌機器/新機器參考)，並在`run_batch.py`平日
+「沒資料」的分支補上Telegram通知(`notify_connectivity(config, "run_batch_no_data",
+...)`)，以後這個情況再發生會馬上被通知到，不用再靠人工發現`industry_closes`是空的
+才回頭查。同時新增了`notifier.run_with_crash_alert()`，包裝住`run_live.py`/
+`run_batch.py`/`refresh_daily_data.py`/`backfill_missing_watchlist_data.py`/
+`recompute_strategy_selection.py`/`check_run_live_heartbeat.py`這6支排程腳本的
+`main()`，任何未捕捉例外都會先發Telegram通知再正常往外拋。
+
+**但`scripts/setup_scheduled_tasks.ps1`裡的時間只是文件/新機器安裝用，不會自動套用到
+已經註冊過的Windows工作排程器任務**——如果另一台電腦也有註冊`TWStocks-RunBatch`這個
+排程任務，pull到這個commit後要在那台電腦的系統管理員PowerShell執行：
+```powershell
+$newTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At "15:40"
+Set-ScheduledTask -TaskName "TWStocks-RunBatch" -Trigger $newTrigger
+```
+(用`Set-ScheduledTask`只換觸發時間，不要整支重跑`setup_scheduled_tasks.ps1`，會把
+S4U登入設定重置回預設，見2026-08-17那則S4U相關記錄)。
+
+同一批也順手修了`6696`仁新的股票分割價格斷層(2026-05-19→05-20收盤價出現剛好10倍的
+斷層，是`_refresh_price_data`只重抓最近5天、股票除權後舊資料沒被重新調整過)——
+**這是`data/*.db`本身的問題，每台電腦要各自檢查**：如果另一台電腦的`bars_daily`裡
+`6696`也有類似的價格斷層(或之後任何股票除權除息後出現類似斷層)，直接對那支股票重跑
+`detect_market_and_fetch_bars(code, period="10y")`整批覆蓋寫入即可(yfinance會自動
+把整段歷史調整到最新的除權除息基準，不用自己算調整係數)。

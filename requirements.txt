@@ -5,6 +5,7 @@ requests
 streamlit
 plotly
 pytest
+ta-lib
 
 # 暫用：Shioaji金鑰到手前，fetch_historical.py用這個抓範例歷史資料。
 # 之後接上shioaji_client.fetch_kbars()後可移除。

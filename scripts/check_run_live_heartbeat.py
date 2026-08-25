@@ -15,7 +15,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from stocks.config import load_config
 from stocks.daily_update import is_market_open_now
 from stocks.db import connect, get_setting, set_setting
-from stocks.notifier import RUN_LIVE_HEARTBEAT_KEY, RUN_LIVE_STALE_SINCE_KEY, RUN_LIVE_STALL_ALERTED_KEY, notify_connectivity
+from stocks.notifier import (
+    RUN_LIVE_HEARTBEAT_KEY,
+    RUN_LIVE_STALE_SINCE_KEY,
+    RUN_LIVE_STALL_ALERTED_KEY,
+    notify_connectivity,
+    run_with_crash_alert,
+)
 
 STALE_AFTER_MINUTES = 10  # run_live.py每5分鐘一個bucket，留1個bucket的緩衝才判定停止，避免單次網路延遲誤報
 GRACE_PERIOD_MINUTES = 10  # 見evaluate_heartbeat說明：第一次發現停止不馬上警告，等下一輪還是停止才真的警告
@@ -94,4 +100,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_with_crash_alert("check_run_live_heartbeat.py", main)

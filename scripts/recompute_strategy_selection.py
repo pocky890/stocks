@@ -30,7 +30,7 @@ from stocks.db import (
     get_disabled_strategies,
     set_disabled_strategies,
 )
-from stocks.notifier import NOTIFIABLE_STRATEGIES
+from stocks.notifier import NOTIFIABLE_STRATEGIES, run_with_crash_alert
 from stocks.strategy_selection import (
     MIN_AVG_RETURN_PCT,
     MIN_PROFIT_FACTOR,
@@ -102,4 +102,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_with_crash_alert("recompute_strategy_selection.py", main)

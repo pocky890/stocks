@@ -32,6 +32,7 @@ from stocks.db import (
     insert_monthly_revenue,
     insert_valuations,
 )
+from stocks.notifier import run_with_crash_alert
 from stocks.yfinance_client import detect_market_and_fetch_bars
 
 MIN_BARS_DAILY = 200  # 低於這個數字視為「價格歷史沒真的回補過」——正常股票10年應該有~2400筆
@@ -117,4 +118,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_with_crash_alert("backfill_missing_watchlist_data.py", main)

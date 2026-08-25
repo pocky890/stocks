@@ -15,6 +15,7 @@ from stocks.strategies.atr_breakout import ATRBreakoutStrategy
 from stocks.strategies.bollinger import BollingerStrategy
 from stocks.strategies.breakout import BreakoutStrategy
 from stocks.strategies.bullish_divergence import BullishDivergenceStrategy
+from stocks.strategies.candlestick_pattern import CandlestickPatternStrategy
 from stocks.strategies.capitulation_reversal import CapitulationReversalStrategy
 from stocks.strategies.chip_momentum import ChipMomentumStrategy
 from stocks.strategies.golden_cross import GoldenCrossStrategy
@@ -51,6 +52,7 @@ STRATEGY_REGISTRY: dict[str, Strategy] = {
     "long_swing": LongSwingStrategy(),
     "bullish_divergence": BullishDivergenceStrategy(),
     "capitulation_reversal": CapitulationReversalStrategy(),
+    "candlestick_pattern": CandlestickPatternStrategy(),
 }
 
 STRATEGY_LABELS: dict[str, str] = {
@@ -73,6 +75,7 @@ STRATEGY_LABELS: dict[str, str] = {
     "long_swing": "中長波段(60>120日均線多頭+法人買超進場，站回20日線且60日線上揚可重新進場，跌破均線3天或3.5倍ATR停損出場)",
     "bullish_divergence": "背離抄底(價格創20日新低但RSI未破底+未超買進場，15%移動停損出場)",
     "capitulation_reversal": "爆量急殺止穩(單日重挫5%+爆量2倍，隔日不破低確認進場，15%移動停損出場)",
+    "candlestick_pattern": "K線組合型態(TA-Lib篩選後4種看漲型態進場，6種看跌型態或停損出場，研究中)",
 }
 # 放這裡(不是dashboard/app.py)是因為notifier.py的Telegram通知也要用同一份中文名稱，
 # 兩處各自維護一份很容易一邊改了忘了改另一邊——策略名稱本身算strategy的metadata，

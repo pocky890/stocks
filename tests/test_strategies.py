@@ -8,6 +8,7 @@ from stocks.strategies.atr_breakout import ATRBreakoutStrategy
 from stocks.strategies.bollinger import BollingerStrategy
 from stocks.strategies.breakout import BreakoutStrategy
 from stocks.strategies.bullish_divergence import BullishDivergenceStrategy
+from stocks.strategies.candlestick_pattern import CandlestickPatternStrategy
 from stocks.strategies.chip_momentum import ChipMomentumStrategy
 from stocks.strategies.golden_cross import GoldenCrossStrategy
 from stocks.strategies.institutional_streak import InstitutionalStreakStrategy
@@ -710,6 +711,72 @@ def test_golden_cross_rsi_filter_blocks_entry_when_overbought():
     assert len(buys) == 1, "把超買門檻拉高到RSI永遠過關，同一筆資料應該能補上第5分進場"
     assert buys[0].price == 10.5
     assert "RSI未超買" in buys[0].detail
+
+
+def test_candlestick_pattern_enters_on_bullish_pattern_and_exits_on_bearish_pattern():
+    # 下跌趨勢後接一組刺透線(CDLPIERCING，看漲反轉)在index16觸發BUY，接著一段上漲後
+    # 接三根黑烏鴉(CDL3BLACKCROWS，看跌)在index39觸發SELL——兩個型態都先用talib直接
+    # 驗證過真的會在這個資料上觸發，不是憑感覺編的K棒。
+    opens = [
+        100, 100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 78, 84, 86, 88,
+        90, 92, 94, 96, 98, 100, 102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 115, 105,
+    ]
+    closes = [
+        100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 80, 84, 86, 88, 90,
+        92, 94, 96, 98, 100, 102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 114, 104, 94,
+    ]
+    highs = [max(o, c) + 0.2 for o, c in zip(opens, closes)]
+    lows = [min(o, c) - 0.2 for o, c in zip(opens, closes)]
+    bars = make_bars(closes, opens=opens, highs=highs, lows=lows)
+
+    # stop_pct刻意設寬(30%)：三根黑烏鴉本身跌幅就有16%，用現行預設15%移動停損會在
+    # 型態走完前就先被停損搶走出場，這裡要驗證的是「型態觸發」這條路徑本身，停損寬度
+    # 另外在test_candlestick_pattern_exits_on_stop_loss_when_no_bearish_pattern_fires測。
+    events = CandlestickPatternStrategy().evaluate("2330", bars, {"stop_mode": "pct", "stop_pct": 0.30})
+
+    buys = [e for e in events if e.direction == Direction.BUY]
+    sells = [e for e in events if e.direction == Direction.SELL]
+    assert len(buys) == 1, "刺透線只該在index16觸發一次BUY"
+    assert buys[0].price == 84
+    assert "CDLPIERCING" in buys[0].detail
+    assert len(sells) == 1, "三根黑烏鴉觸發一次SELL，不該被停損搶先出場(價格一路上漲，停損沒被觸及)"
+    assert sells[0].price == 94
+    assert "CDL3BLACKCROWS" in sells[0].detail
+    assert buys[0].ts < sells[0].ts
+
+
+def test_candlestick_pattern_exits_on_stop_loss_when_no_bearish_pattern_fires():
+    # 進場後改成每天小跌1(平滑下跌，經talib驗證過不會觸發任何一種看跌型態)，只能靠
+    # 停損出場——驗證看跌型態出場不是唯一出口，不會讓虧損部位死等一個永遠不會出現的訊號。
+    opens = [100, 100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 78, 84]
+    closes = [100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 80, 84, 86]
+    prev = 84
+    grind_opens, grind_closes = [], []
+    for _ in range(20):
+        grind_opens.append(prev)
+        prev -= 1
+        grind_closes.append(prev)
+    opens = opens[:-1] + grind_opens
+    closes = closes[:-1] + grind_closes
+    highs = [max(o, c) + 0.2 for o, c in zip(opens, closes)]
+    lows = [min(o, c) - 0.2 for o, c in zip(opens, closes)]
+    bars = make_bars(closes, opens=opens, highs=highs, lows=lows)
+
+    events = CandlestickPatternStrategy().evaluate("2330", bars, {"stop_mode": "pct", "stop_pct": 0.15})
+
+    buys = [e for e in events if e.direction == Direction.BUY]
+    sells = [e for e in events if e.direction == Direction.SELL]
+    assert len(buys) == 1 and buys[0].price == 84
+    assert len(sells) == 1, "平滑下跌不會觸發任何看跌型態，只能靠停損出場"
+    assert "停損" in sells[0].detail
+    assert sells[0].price < 84 * 0.85, "跌破15%移動停損才該出場"
+
+
+def test_candlestick_pattern_stays_flat_generates_no_signal():
+    closes = [100 + (i % 3) for i in range(30)]  # 窄幅盤整，不該觸發任何看漲/看跌型態
+    bars = make_bars(closes)
+    events = CandlestickPatternStrategy().evaluate("2330", bars, {})
+    assert events == []
 
 
 def test_every_registered_strategy_has_a_chinese_label():

@@ -12,7 +12,9 @@ from stocks.notifier import (
     notify_ex_dividend_today,
     notify_reminder,
     notify_resolved,
+    notify_script_failed,
     notify_symbol_signals,
+    run_with_crash_alert,
 )
 
 EMPTY_BARS = pd.DataFrame(columns=["close"])
@@ -390,6 +392,50 @@ def test_notify_connectivity_lost_and_restored(captured_calls):
     assert len(captured_calls) == 2
     assert "連線中斷" in captured_calls[0]["data"]["text"]
     assert "連線已恢復" in captured_calls[1]["data"]["text"]
+
+
+def test_run_with_crash_alert_notifies_and_reraises_on_exception(monkeypatch, captured_calls):
+    monkeypatch.setattr("stocks.notifier.load_config", lambda: make_config())
+
+    def boom():
+        raise ValueError("模擬崩潰")
+
+    with pytest.raises(ValueError, match="模擬崩潰"):
+        run_with_crash_alert("run_batch.py", boom)
+
+    assert len(captured_calls) == 1
+    text = captured_calls[0]["data"]["text"]
+    assert "run_batch.py" in text
+    assert "模擬崩潰" in text
+
+
+def test_run_with_crash_alert_does_not_notify_on_success(captured_calls):
+    run_with_crash_alert("run_batch.py", lambda: None)
+    assert captured_calls == []
+
+
+def test_run_with_crash_alert_swallows_notify_failure_and_still_reraises_original(monkeypatch, captured_calls):
+    # 連load_config()本身都失敗(例如config.json壞了)時，原始例外要正常往外拋，
+    # 不能被通知機制自己的錯誤蓋掉或吞掉
+    monkeypatch.setattr("stocks.notifier.load_config", lambda: (_ for _ in ()).throw(RuntimeError("讀不到設定")))
+
+    def boom():
+        raise ValueError("原始例外")
+
+    with pytest.raises(ValueError, match="原始例外"):
+        run_with_crash_alert("run_batch.py", boom)
+
+    assert captured_calls == []
+
+
+def test_notify_script_failed_includes_script_name_and_error(captured_calls):
+    config = make_config()
+    notify_script_failed(config, "recompute_strategy_selection.py", "KeyError: '2330'")
+
+    assert len(captured_calls) == 1
+    text = captured_calls[0]["data"]["text"]
+    assert "recompute_strategy_selection.py" in text
+    assert "KeyError" in text
 
 
 def test_notify_batch_summary_lists_buy_events_for_symbols_outside_watchlist(captured_calls):

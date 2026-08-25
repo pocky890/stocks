@@ -11,6 +11,15 @@ api.daily_quotes()/三大法人API都沒有「只查特定股票」的接口，�
 (~2000檔OHLCV + TWSE/TPEx各一次籌碼呼叫)，篩選出觀察清單再寫入DB/評估——全市場的
 部分不落地，只是過濾用，所以多抓這份資料不會多打2000次API。
 
+2026-08-25發現：`api.daily_quotes(date=today)`在收盤(13:30)後30分鐘(排程原訂14:00)
+呼叫，「當天」的資料還沒齊全，會回傳空結果——不是真的非交易日，也不是帳號/流量限制
+問題(直接手動在15:34呼叫同一天的日期，同一組帳密，正常拿到1981檔資料)。這台電腦的
+`run_batch.log`顯示2026-08-07~08-25每個交易日14:00這次呼叫都是空的，代表這個排程時間
+點對Shioaji模擬帳號的全市場日資料來說太早——腳本原本把「沒資料」直接當成「今天休市」
+處理並乾淨結束(不是crash，Windows工作排程器看到的是「成功」，這個問題因此沒有被察覺，
+持續了近3週)。已把`scripts/setup_scheduled_tasks.ps1`的排程時間從14:00延後到15:40
+(留在確認可行的15:34之後一點緩衝)。
+
 2026-08-16新增：同一次全市場daily_quotes()呼叫，順便篩出「跟觀察清單同產業」的股票
 收盤價存進industry_closes，餵給circuit_breaker.py算「這個產業全市場有幾成股票跌破
 自己20日均線」，收盤後這裡順便重算一次斷路器的開關狀態(run_live.py隔天盤中只讀狀態、
@@ -46,7 +55,7 @@ from stocks.db import (
     prune_industry_closes,
 )
 from stocks.models import Tier
-from stocks.notifier import NOTIFIABLE_STRATEGIES
+from stocks.notifier import NOTIFIABLE_STRATEGIES, notify_connectivity, run_with_crash_alert
 from stocks.shioaji_client import ShioajiClient
 from stocks.signal_engine import evaluate_all
 
@@ -70,7 +79,12 @@ def main():
     all_quotes = client.fetch_daily_quotes(today)
     bars = [b for b in all_quotes if b.symbol in watchlist]
     if not bars:
-        print("今天沒有資料（非交易日？）")
+        if today.weekday() < 5:  # 平日「沒資料」不正常，值得示警——這正是2026-08-25發現的
+            # 排程時間太早那個bug的徵兆，少數幾天國定假日誤報可以接受(這個專案沒有假日
+            # 行事曆，跟is_market_open_now同一個既有取捨)
+            notify_connectivity(config, "run_batch_no_data", f"{today}(平日)呼叫daily_quotes()沒有資料，可能是排程時間太早或Shioaji異常")
+        print("今天沒有資料（可能是非交易日，也可能是排程時間太早、Shioaji當天資料還沒齊全——"
+              "見class docstring 2026-08-25那則說明）")
         client.disconnect()
         return
     print(f"共 {len(bars)} 檔")
@@ -130,4 +144,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_with_crash_alert("run_batch.py", main)

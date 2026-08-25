@@ -3,7 +3,7 @@ from datetime import date
 
 import pandas as pd
 
-from stocks.config import Config
+from stocks.config import Config, load_config
 from stocks.indicators import sma
 from stocks.models import Direction, SignalEvent
 from stocks.strategies import strategy_label
@@ -37,6 +37,8 @@ NOTIFIABLE_STRATEGIES = {
     "long_swing",
     "bullish_divergence",
     "capitulation_reversal",
+    "candlestick_pattern",  # 2026-08-25新增：TA-Lib篩選後的4種看漲+6種看跌K線組合型態，
+    # 見src/stocks/strategies/candlestick_pattern.py docstring說明篩選/驗證過程
 }
 _MA_PERIODS = (5, 10, 20, 60)
 _MA_NAMES = {20: "月", 60: "季"}  # 5、10維持數字講法，20/60叫月線/季線，跟dashboard命名一致
@@ -318,11 +320,44 @@ def notify_connectivity(config: Config, event_type: str, detail: str = "") -> bo
         "restored": "連線已恢復",
         "run_live_stalled": "run_live.py心跳中斷",
         "run_live_recovered": "run_live.py心跳恢復",
+        "run_batch_no_data": "run_batch.py平日呼叫daily_quotes()沒有資料",
     }.get(event_type, event_type)
     text = f"[系統] {label}"
     if detail:
         text += f" — {detail}"
     return send_message(config.telegram_bot_token, config.telegram_chat_id, text)
+
+
+def notify_script_failed(config: Config, script_name: str, error: str) -> bool:
+    """排程腳本(run_live.py/run_batch.py/scripts/*.py)未捕捉例外時的警告——見
+    run_with_crash_alert()。"""
+    text = f"[系統] {script_name} 執行時發生未預期的例外，已中止 — {error}"
+    return send_message(config.telegram_bot_token, config.telegram_chat_id, text)
+
+
+def run_with_crash_alert(script_name: str, main_fn) -> None:
+    """包裝排程腳本的main()：main_fn()丟出任何未捕捉例外時，先送一則Telegram通知
+    再重新拋出(不吞例外，Windows工作排程器照樣會記錄成失敗)——2026-08-25發現
+    run_batch.py因為排程時間太早、daily_quotes()回傳空結果，程式碼把這個狀況當成
+    「今天休市」乾淨結束，Task Scheduler看到的是「成功」，這個問題因此完全沒被察覺，
+    持續了近3週。這支函式解決的是「腳本真的crash」這一類(未捕捉例外)，「腳本邏輯上
+    誤判成功但其實沒做該做的事」這一類(像run_batch.py那次)沒辦法靠這裡自動偵測，
+    要各自在判斷式裡明確呼叫notify_connectivity()——這正是run_batch.py「今天沒有
+    資料」那個分支額外補上通知的原因。
+
+    這裡才(不是main_fn()呼叫前)才load_config()，是因為main_fn()本身通常也會呼叫一次
+    load_config()——如果連load_config()本身都拋例外(例如config.json壞了)，這裡的
+    load_config()會再次失敗，退回print+沉默失敗(見except Exception: pass)，不會讓
+    通知機制本身的錯誤蓋掉原始例外或造成新的crash。"""
+    try:
+        main_fn()
+    except Exception as exc:
+        try:
+            config = load_config()
+            notify_script_failed(config, script_name, f"{type(exc).__name__}: {exc}")
+        except Exception:
+            pass  # 連config都讀不到/Telegram也送不出去，至少讓原始例外正常往外拋、留在log裡
+        raise
 
 
 def notify_batch_summary(config: Config, events: list[SignalEvent], watchlist: set[str]) -> bool:
