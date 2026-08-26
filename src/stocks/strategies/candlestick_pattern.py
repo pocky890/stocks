@@ -12,6 +12,28 @@ from stocks.models import Direction, SignalEvent
 DEFAULT_BULLISH_PATTERNS = ["CDLPIERCING", "CDLXSIDEGAP3METHODS", "CDL3OUTSIDE", "CDLGAPSIDESIDEWHITE"]
 DEFAULT_BEARISH_PATTERNS = ["CDL3BLACKCROWS", "CDLINNECK", "CDLTRISTAR", "CDLSEPARATINGLINES", "CDLTHRUSTING", "CDL2CROWS"]
 
+# TA-Lib函式名稱沒有中文，Telegram通知/dashboard要顯示的話得自己對照——只列這10種
+# 目前會用到的型態，不是61種全部都翻譯。
+PATTERN_LABELS: dict[str, str] = {
+    "CDLPIERCING": "刺透線",
+    "CDLXSIDEGAP3METHODS": "上升缺口三法",
+    "CDL3OUTSIDE": "三外側線",
+    "CDLGAPSIDESIDEWHITE": "跳空並列陽線",
+    "CDL3BLACKCROWS": "三烏鴉",
+    "CDLINNECK": "頸內線",
+    "CDLTRISTAR": "三星",
+    "CDLSEPARATINGLINES": "分離線",
+    "CDLTHRUSTING": "插入線",
+    "CDL2CROWS": "二烏鴉",
+}
+
+
+def pattern_label(name: str) -> str:
+    """型態的英文鍵值(例如"CDLPIERCING")只在程式內部跟TA-Lib溝通用，通知/畫面上一律
+    顯示中文——沒有對照到的型態(例如之後擴充清單忘了補中文)原樣顯示英文鍵值，不會
+    crash，跟strategies/__init__.py的strategy_label()同一個fallback慣例。"""
+    return PATTERN_LABELS.get(name, name)
+
 
 class CandlestickPatternStrategy:
     """K線組合型態策略(2026-08-25已加入NOTIFIABLE_STRATEGIES，會實際推播Telegram通知)。
@@ -94,7 +116,9 @@ class CandlestickPatternStrategy:
                     stop = None
                     peak = None
                 elif bearish_trigger[i]:
-                    events.append(SignalEvent(symbol, self.name, Direction.SELL, price, t, f"出現看跌型態{bearish_detail[i]}"))
+                    events.append(
+                        SignalEvent(symbol, self.name, Direction.SELL, price, t, f"出現看跌型態{pattern_label(bearish_detail[i])}")
+                    )
                     in_position = False
                     stop = None
                     peak = None
@@ -102,6 +126,8 @@ class CandlestickPatternStrategy:
                 in_position = True
                 peak = price
                 stop = price * (1 - stop_pct) if stop_mode == "pct" else low_arr[i] * (1 - structural_stop_buffer_pct)
-                events.append(SignalEvent(symbol, self.name, Direction.BUY, price, t, f"出現看漲型態{bullish_detail[i]}"))
+                events.append(
+                    SignalEvent(symbol, self.name, Direction.BUY, price, t, f"出現看漲型態{pattern_label(bullish_detail[i])}")
+                )
 
         return events

@@ -738,11 +738,18 @@ def test_candlestick_pattern_enters_on_bullish_pattern_and_exits_on_bearish_patt
     sells = [e for e in events if e.direction == Direction.SELL]
     assert len(buys) == 1, "刺透線只該在index16觸發一次BUY"
     assert buys[0].price == 84
-    assert "CDLPIERCING" in buys[0].detail
+    assert "刺透線" in buys[0].detail, "通知/detail要顯示中文型態名稱，不是TA-Lib的英文函式名稱"
     assert len(sells) == 1, "三根黑烏鴉觸發一次SELL，不該被停損搶先出場(價格一路上漲，停損沒被觸及)"
     assert sells[0].price == 94
-    assert "CDL3BLACKCROWS" in sells[0].detail
+    assert "三烏鴉" in sells[0].detail, "通知/detail要顯示中文型態名稱，不是TA-Lib的英文函式名稱"
     assert buys[0].ts < sells[0].ts
+
+
+def test_candlestick_pattern_default_patterns_all_have_chinese_labels():
+    from stocks.strategies.candlestick_pattern import DEFAULT_BEARISH_PATTERNS, DEFAULT_BULLISH_PATTERNS, PATTERN_LABELS
+
+    missing = set(DEFAULT_BULLISH_PATTERNS + DEFAULT_BEARISH_PATTERNS) - set(PATTERN_LABELS)
+    assert missing == set(), f"這些型態還沒補中文標籤，通知會直接顯示TA-Lib英文函式名稱：{missing}"
 
 
 def test_candlestick_pattern_exits_on_stop_loss_when_no_bearish_pattern_fires():
