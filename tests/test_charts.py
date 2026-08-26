@@ -45,3 +45,63 @@ def test_price_and_chip_chart_no_weekday_rangebreak_when_no_gaps():
     rangebreaks = fig.layout.xaxis.rangebreaks
     weekday_breaks = [rb for rb in rangebreaks if getattr(rb, "values", None)]
     assert weekday_breaks == []
+
+
+def test_price_and_chip_chart_draws_buy_and_sell_markers_below_low_above_high():
+    dates = pd.bdate_range("2026-08-03", "2026-08-07")
+    bars = _make_bars(dates)  # close/high/low/open都是0..4這種遞增小數字
+    buy_date, sell_date = dates[1], dates[3]
+    signal_markers = [
+        {"date": buy_date, "direction": "buy", "entries": [{"label": "K線組合型態", "price": 1.0}]},
+        {"date": sell_date, "direction": "sell", "entries": [{"label": "外資買超動能", "price": 3.0}]},
+    ]
+
+    fig = price_and_chip_chart(bars, None, signal_markers=signal_markers)
+
+    buy_trace = next(t for t in fig.data if t.name == "買進訊號")
+    sell_trace = next(t for t in fig.data if t.name == "賣出訊號")
+    assert list(buy_trace.x) == [buy_date]
+    assert buy_trace.y[0] < bars.loc[buy_date, "low"], "買進標記要畫在低點下方，不能蓋住K棒"
+    assert "K線組合型態" in buy_trace.text[0] and "1.00" in buy_trace.text[0]
+    assert list(sell_trace.x) == [sell_date]
+    assert sell_trace.y[0] > bars.loc[sell_date, "high"], "賣出標記要畫在高點上方，不能蓋住K棒"
+    assert "外資買超動能" in sell_trace.text[0] and "3.00" in sell_trace.text[0]
+
+
+def test_price_and_chip_chart_merges_same_day_same_direction_signals_into_one_marker():
+    dates = pd.bdate_range("2026-08-03", "2026-08-07")
+    bars = _make_bars(dates)
+    buy_date = dates[2]
+    signal_markers = [
+        {
+            "date": buy_date,
+            "direction": "buy",
+            "entries": [{"label": "K線組合型態", "price": 2.0}, {"label": "外資買超動能", "price": 2.0}],
+        }
+    ]
+
+    fig = price_and_chip_chart(bars, None, signal_markers=signal_markers)
+
+    buy_trace = next(t for t in fig.data if t.name == "買進訊號")
+    assert len(buy_trace.x) == 1, "同一天同方向合併成一個標記，不是兩個三角形疊在一起"
+    assert "K線組合型態" in buy_trace.text[0]
+    assert "外資買超動能" in buy_trace.text[0]
+
+
+def test_price_and_chip_chart_skips_markers_for_dates_outside_bars():
+    dates = pd.bdate_range("2026-08-03", "2026-08-07")
+    bars = _make_bars(dates)
+    signal_markers = [{"date": pd.Timestamp("2026-01-01"), "direction": "buy", "entries": [{"label": "x", "price": 1.0}]}]
+
+    fig = price_and_chip_chart(bars, None, signal_markers=signal_markers)
+
+    assert not any(t.name == "買進訊號" for t in fig.data), "不在bars範圍內的日期不該畫出標記或crash"
+
+
+def test_price_and_chip_chart_no_markers_when_signal_markers_omitted():
+    dates = pd.bdate_range("2026-08-03", "2026-08-07")
+    bars = _make_bars(dates)
+
+    fig = price_and_chip_chart(bars, None)
+
+    assert not any(t.name in ("買進訊號", "賣出訊號") for t in fig.data)

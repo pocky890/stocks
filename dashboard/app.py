@@ -10,8 +10,10 @@ import pandas as pd
 import streamlit as st
 
 from charts import intraday_line_chart, kd_chart, price_and_chip_chart
+from stocks.circuit_breaker import compute_effective_breadth_state, filter_historical_buy_events
 from stocks.config import load_config
 from stocks.daily_update import add_symbol_to_watchlist, check_and_update, is_market_open_now, should_check_for_updates
+from stocks.models import Direction, SignalEvent
 from stocks.notifier import NOTIFIABLE_STRATEGIES
 from stocks.db import (
     attach_institutional_flows,
@@ -20,6 +22,7 @@ from stocks.db import (
     bars_to_dataframe,
     connect,
     export_watchlist_snapshot,
+    fetch_all_industry_codes,
     fetch_bars_daily,
     fetch_ex_dividend_schedule,
     fetch_institutional_flows,
@@ -188,6 +191,53 @@ def _cached_overview_rows_for(_config, codes: tuple):
 EX_DIVIDEND_DISPLAY_SINCE = "2024-01-01"
 
 
+def _build_signal_markers(conn, config, symbol: str, bars: pd.DataFrame) -> list[dict]:
+    """K線圖買/賣三角形標記用的資料——2026-08-26新增。只取NOTIFIABLE_STRATEGIES(9支
+    「進出場邏輯完整」的策略，會推播Telegram的那些)，10支單一指標策略(RSI/MACD/KD
+    交叉等)不畫，不然K線圖會被淹沒(這幾支交叉頻繁，噪音遠大於NOTIFIABLE_STRATEGIES)。
+
+    直接查signal_events(不重新backtest)，逐支策略各自查(不用單一大limit)，避免某支
+    交叉頻繁的策略(如果之後被加進NOTIFIABLE_STRATEGIES)把還沒查到的舊訊號擠出LIMIT。
+    signal_events.ts是完整時間戳記(run_live.py寫入時故意換成觸發當下的時間，通知上
+    才顯示合理時間，見run_live.py說明)，這裡正規化成當天午夜——一來K線圖只有日期概念
+    的x軸，二來要跟bars.index/斷路器回放的effective_active_state(也是日期索引)對得起來。
+
+    套用跟watchlist_view.build_paper_trades_for_symbol同一套斷路器回放邏輯
+    (filter_historical_buy_events)：BUY如果當時被斷路器擋下(沒有推播Telegram)就不畫，
+    確保圖上看到的標記跟使用者實際收到的通知一致，不是「策略技術上有觸發」就畫。SELL
+    永遠不擋。
+
+    同一天同方向如果有多支策略觸發，合併成一筆(entries列出各自的策略名稱+價位)，避免
+    同一個位置疊好幾個三角形看不清楚。"""
+    if bars.empty:
+        return []
+
+    events: list[SignalEvent] = []
+    for strategy_name in NOTIFIABLE_STRATEGIES:
+        for row in fetch_signal_events(conn, symbol=symbol, strategy=strategy_name, limit=1000):
+            events.append(
+                SignalEvent(
+                    symbol=row["symbol"],
+                    strategy=row["strategy"],
+                    direction=Direction(row["direction"]),
+                    price=row["price"],
+                    ts=pd.Timestamp(row["ts"]).normalize(),
+                    detail=row["detail"] or "",
+                )
+            )
+
+    industry_code = fetch_all_industry_codes(conn).get(symbol)
+    effective_active_state = compute_effective_breadth_state(conn, config, industry_code)
+    events = filter_historical_buy_events(events, effective_active_state, bars, config)
+
+    grouped: dict[tuple, dict] = {}
+    for e in sorted(events, key=lambda e: e.ts):
+        key = (e.ts, e.direction.value)
+        group = grouped.setdefault(key, {"date": e.ts, "direction": e.direction.value, "entries": []})
+        group["entries"].append({"label": strategy_label(e.strategy), "price": e.price})
+    return list(grouped.values())
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def _cached_chart_data(_config, symbol: str):
     """K線圖頁籤的資料抓取+畫圖包一層快取——這張圖疊了K線+4條均線+布林通道+成交量+
@@ -206,11 +256,12 @@ def _cached_chart_data(_config, symbol: str):
             for r in reversed(fetch_ex_dividend_schedule(conn, symbol))
             if r["ex_date"] >= EX_DIVIDEND_DISPLAY_SINCE
         ]
+        signal_markers = _build_signal_markers(conn, _config, symbol, bars)
 
     fig = None
     if not bars.empty:
         flow_df = pd.DataFrame(flow_rows) if flow_rows else None
-        fig = price_and_chip_chart(bars, flow_df, ma_windows=[5, 10, 20, 60])
+        fig = price_and_chip_chart(bars, flow_df, ma_windows=[5, 10, 20, 60], signal_markers=signal_markers)
 
     return {
         "bars_empty": bars.empty,

@@ -10,10 +10,49 @@ def _ma_label(window: int) -> str:
     return f"{MA_NAMES[window]}線" if window in MA_NAMES else f"{window}日均線"
 
 
+def _add_signal_markers(fig: go.Figure, bars: pd.DataFrame, signal_markers: list[dict]) -> None:
+    """在K線圖(row=1)疊買/賣訊號三角形——signal_markers是dashboard/app.py先合併過的
+    [{"date": pd.Timestamp(當天午夜), "direction": "buy"/"sell",
+    "entries": [{"label": "策略中文名", "price": float}, ...]}, ...]，同一天同方向已經
+    合併成一筆(entries可能有多支策略，各自的價位分開列，大多數情況會一樣，因為都是當天
+    收盤價，但不假設一定相同)，這裡不用再處理合併邏輯。買進畫在當天低點下方、賣出畫在
+    高點上方，各自留一點offset(視覺範圍的2%)才不會蓋住K棒本身——這個offset遠小於後面
+    y軸範圍的8%padding，不會被裁到。"""
+    if not signal_markers or bars.empty:
+        return
+    price_range = bars["high"].max() - bars["low"].min()
+    offset = price_range * 0.02 if price_range > 0 else 0
+
+    for direction, marker_symbol, color, anchor_col, sign, trace_name in [
+        ("buy", "triangle-up", "red", "low", -1, "買進訊號"),
+        ("sell", "triangle-down", "green", "high", 1, "賣出訊號"),
+    ]:
+        rows = [m for m in signal_markers if m["direction"] == direction and m["date"] in bars.index]
+        if not rows:
+            continue
+        xs = [m["date"] for m in rows]
+        ys = [bars.loc[m["date"], anchor_col] + sign * offset for m in rows]
+        texts = ["<br>".join(f"{e['label']} {e['price']:.2f}" for e in m["entries"]) for m in rows]
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=ys,
+                mode="markers",
+                marker=dict(symbol=marker_symbol, size=11, color=color, line=dict(width=1, color="white")),
+                name=trace_name,
+                text=texts,
+                hovertemplate="%{text}<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+
+
 def price_and_chip_chart(
     bars: pd.DataFrame,
     flow_df: pd.DataFrame | None = None,
     ma_windows: list[int] = (5, 10, 20, 60),
+    signal_markers: list[dict] | None = None,
 ) -> go.Figure:
     """K線圖+均線+布林通道，下面依序疊成交量、三大法人買賣超、KD、MACD——
     2026-08-15使用者要求把籌碼面資料搬到K線圖下方一起比對，不要分開頁籤來回切換，
@@ -29,7 +68,11 @@ def price_and_chip_chart(
     資料的日期」(週末/國定假日)整批跳過不畫，K棒之間才會緊接在一起，不是拉滿整段日曆時間
     留一堆空白。K線/成交量/KD/MACD/籌碼每一段的y軸範圍都跟著這個可視窗口算，不是套用
     plotly對「整段歷史資料」的預設autorange(那樣會被10年前的極端值拉爆比例，近3個月的細節
-    被壓成一條線)——KD例外，固定[0,100]範圍，那本來就是它的定義域，不需要動態算。"""
+    被壓成一條線)——KD例外，固定[0,100]範圍，那本來就是它的定義域，不需要動態算。
+
+    signal_markers(見_add_signal_markers)可選——2026-08-26新增，dashboard/app.py先把
+    NOTIFIABLE_STRATEGIES的歷史BUY/SELL訊號(已套用斷路器過濾，跟實際收到的通知一致)
+    合併成「每天每個方向一筆」，這裡只負責畫在K棒上，不做資料層的合併/過濾。"""
     has_flow = flow_df is not None and not flow_df.empty
 
     row_specs = [{"secondary_y": False}]  # row 1: K線+均線+布林通道
@@ -93,6 +136,8 @@ def price_and_chip_chart(
             row=1,
             col=1,
         )
+
+    _add_signal_markers(fig, bars, signal_markers or [])
 
     volume_row = 2
     volume_colors = ["red" if c >= o else "green" for o, c in zip(bars["open"], close)]

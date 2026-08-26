@@ -32,6 +32,7 @@ import pandas as pd
 
 from stocks.config import Config
 from stocks.db import fetch_all_industry_codes, fetch_industry_closes, get_setting, set_setting
+from stocks.models import Direction, SignalEvent
 
 STATE_KEY = "circuit_breaker_state"  # app_settings裡存{industry_code: bool}的JSON，
 # 用app_settings(不另開一張表)是因為這專案已經有這個key-value機制、也是disabled_
@@ -174,3 +175,57 @@ def is_buy_suppressed(
     if pd.isna(latest_ma):
         return False
     return bool(close.iloc[-1] < latest_ma)
+
+
+def compute_effective_breadth_state(conn, config: Config, industry_code: str | None) -> pd.Series | None:
+    """算出某產業「當天收盤後」的斷路器on/off狀態(index是pd.Timestamp，已經shift(1)過，
+    代表隔天才生效，跟run_live.py正式環境的時間點一致)，回傳None代表industry_code是
+    None(股票查不到產業代碼，例如興櫃股票)或這個產業完全沒有資料——呼叫端(filter_
+    historical_buy_events)遇到None要視為「整段期間都沒有斷路器生效」，不套用任何過濾。
+
+    只依industry_code算一次，不分策略——同一支股票要對多支NOTIFIABLE_STRATEGIES各自
+    過濾BUY事件時，呼叫端應該只呼叫這支函式一次、把結果重複傳給filter_historical_buy_
+    events，不要每支策略各自重算一次一模一樣的industry breadth序列(compute_breadth_
+    series要查DB，重算9次沒有必要)。"""
+    if industry_code is None:
+        return None
+    breadth_pct = compute_breadth_series(conn, industry_code, config.circuit_breaker_ma_period)
+    active_state = replay_active_state(breadth_pct, config.circuit_breaker_enter_threshold, config.circuit_breaker_exit_threshold)
+    return active_state.shift(1).fillna(False)
+
+
+def filter_historical_buy_events(
+    events: list[SignalEvent], effective_active_state: pd.Series | None, own_bars: pd.DataFrame, config: Config
+) -> list[SignalEvent]:
+    """套用compute_effective_breadth_state()算好的「當時」斷路器狀態，過濾掉當時會被
+    擋下、不會推播的BUY——跟is_buy_suppressed()解決同一個問題，差別是那支是run_live.py
+    盤中用的「現在單一時間點」判斷，這支是dashboard用的「一整段歷史序列」回放，方法論
+    相同(shift(1)過的active_state+own_ma_period的AND條件)，只是輸入輸出的形狀不一樣。
+    2026-08-26從watchlist_view.build_paper_trades_for_symbol抽出來，讓「模擬交易紀錄」
+    表格跟K線圖買賣標記共用同一套邏輯，不用各自維護一份、之後斷路器規則改動也只要改
+    一個地方。
+
+    SELL永遠不擋，CIRCUIT_BREAKER_EXEMPT_STRATEGIES裡的策略完全跳過這個過濾。"""
+    if effective_active_state is None:
+        return events
+
+    own_ma = None
+    own_below_ma = None
+    if config.circuit_breaker_own_ma_period is not None:
+        own_ma = own_bars["close"].rolling(config.circuit_breaker_own_ma_period).mean()
+        own_below_ma = own_bars["close"] < own_ma
+
+    def suppressed(ts) -> bool:
+        if ts not in effective_active_state.index or not effective_active_state.loc[ts]:
+            return False
+        if own_ma is None:  # own_ma_period=None(現行)：純看產業寬度，見is_buy_suppressed()說明
+            return True
+        if ts not in own_ma.index or pd.isna(own_ma.loc[ts]):
+            return False
+        return bool(own_below_ma.loc[ts])
+
+    return [
+        e
+        for e in events
+        if e.direction != Direction.BUY or e.strategy in CIRCUIT_BREAKER_EXEMPT_STRATEGIES or not suppressed(e.ts)
+    ]

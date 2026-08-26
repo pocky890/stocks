@@ -6,12 +6,15 @@ from stocks import db
 from stocks.circuit_breaker import (
     compute_breadth_pct,
     compute_breadth_series,
+    compute_effective_breadth_state,
+    filter_historical_buy_events,
     is_buy_suppressed,
     load_active_state,
     refresh_industry_states,
     replay_active_state,
 )
 from stocks.config import Config
+from stocks.models import Direction, SignalEvent
 
 
 def make_config(db_path: str, enter=0.60, exit_=0.40, ma_period=3) -> Config:
@@ -169,3 +172,71 @@ def test_load_active_state_defaults_to_empty_dict(tmp_path):
     db.init_db(db_path)
     with db.connect(db_path) as conn:
         assert load_active_state(conn) == {}
+
+
+def test_compute_effective_breadth_state_returns_none_for_unclassified_symbol(tmp_path):
+    # industry_code是None(例如興櫃股票查不到產業代碼)——不套用任何過濾，跟is_buy_
+    # suppressed()對industry_code is None的處理一致(缺資料時保守地不生效)。
+    db_path = str(tmp_path / "test.db")
+    db.init_db(db_path)
+    config = make_config(db_path, ma_period=3)
+    with db.connect(db_path) as conn:
+        state = compute_effective_breadth_state(conn, config, None)
+    assert state is None
+
+
+def test_compute_effective_breadth_state_shifts_by_one_day(tmp_path):
+    # 正式環境裡斷路器狀態要收盤後才更新、隔天才生效(見load_active_state)——這裡驗證
+    # 回傳的序列已經shift(1)過，不是「當天收盤後」的原始狀態：兩支股票在第3天(Jan3)
+    # 同時跌破自己3日均線(寬度從0%變100%，觸發on)，第4天(Jan4)繼續維持跌破——shift過
+    # 的狀態應該是「觸發當天(Jan3)還沒生效，隔一天(Jan4)才生效」。
+    db_path = str(tmp_path / "test.db")
+    db.init_db(db_path)
+    config = make_config(db_path, enter=0.60, exit_=0.40, ma_period=3)
+    start = date(2026, 1, 1)
+    with db.connect(db_path) as conn:
+        insert_closes(conn, "24", "AAA", [8, 9, 10, 6, 4], start)  # Jan3(MA9)收10未破，Jan4(MA8.33)收6破
+        insert_closes(conn, "24", "BBB", [8, 9, 10, 6, 4], start)
+        state = compute_effective_breadth_state(conn, config, "24")
+    assert list(state.index.strftime("%Y-%m-%d")) == ["2026-01-03", "2026-01-04", "2026-01-05"]
+    assert list(state.values) == [False, False, True], "Jan3觸發當天還沒生效，Jan4/Jan5才生效"
+
+
+def make_signal_event(strategy: str, direction: Direction, ts_str: str, price: float = 100.0) -> SignalEvent:
+    return SignalEvent(symbol="3711", strategy=strategy, direction=direction, price=price, ts=pd.Timestamp(ts_str), detail="")
+
+
+def test_filter_historical_buy_events_returns_unchanged_when_state_is_none():
+    events = [make_signal_event("chip_momentum", Direction.BUY, "2026-01-05")]
+    config = make_config("unused.db")
+    assert filter_historical_buy_events(events, None, pd.DataFrame({"close": [10, 11]}), config) == events
+
+
+def test_filter_historical_buy_events_drops_suppressed_buys_but_keeps_sells():
+    active_state = pd.Series([True, True], index=pd.to_datetime(["2026-01-05", "2026-01-06"]))
+    events = [
+        make_signal_event("chip_momentum", Direction.BUY, "2026-01-05"),
+        make_signal_event("chip_momentum", Direction.SELL, "2026-01-06"),
+    ]
+    config = make_config("unused.db")  # own_ma_period預設None，純看產業寬度
+    result = filter_historical_buy_events(events, active_state, pd.DataFrame({"close": [10, 11]}), config)
+    assert [e.direction for e in result] == [Direction.SELL], "BUY該被擋下，SELL永遠不擋"
+
+
+def test_filter_historical_buy_events_exempts_circuit_breaker_exempt_strategies():
+    active_state = pd.Series([True], index=pd.to_datetime(["2026-01-05"]))
+    events = [make_signal_event("bullish_divergence", Direction.BUY, "2026-01-05")]
+    config = make_config("unused.db")
+    result = filter_historical_buy_events(events, active_state, pd.DataFrame({"close": [10]}), config)
+    assert result == events, "CIRCUIT_BREAKER_EXEMPT_STRATEGIES裡的策略完全跳過這個過濾"
+
+
+def test_filter_historical_buy_events_applies_own_ma_and_condition_when_configured():
+    active_state = pd.Series([True], index=pd.to_datetime(["2026-01-03"]))
+    own_bars = pd.DataFrame({"close": [12, 10, 8]}, index=pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-03"]))
+    events = [make_signal_event("golden_cross", Direction.BUY, "2026-01-03")]
+    config = make_config("unused.db")
+    config = Config(**{**config.__dict__, "circuit_breaker_own_ma_period": 3})
+
+    result = filter_historical_buy_events(events, active_state, own_bars, config)
+    assert result == [], "own_ma_period設定時，產業寬度觸發+自己跌破均線才擋(這裡close 8 < MA(12,10,8)=10)"
