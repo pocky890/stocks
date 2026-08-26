@@ -94,11 +94,24 @@ class ShioajiClient:
     def fetch_kbars(self, symbol: str, start: str, end: str) -> list[Bar]:
         """start/end格式'YYYY-MM-DD'。回傳日K或分K依Shioaji的kbars()本身行為，
         呼叫端決定要抓多細的區間。用背景執行緒包逾時，見KBARS_TIMEOUT_SECONDS說明——
-        不能只靠kbars()自己宣稱的timeout參數。"""
-        contract = self.api.Contracts.Stocks[symbol]
+        不能只靠kbars()自己宣稱的timeout參數。
+
+        2026-08-26發現：`self.api.Contracts.Stocks[symbol]`這個合約查詢原本寫在
+        executor.submit()外面，沒有被這裡的逾時保護包到——如果Contracts是懶載入
+        (lazy-load，第一次查某支股票時才觸發背景網路同步)且剛好卡住，這個查詢會
+        無限期卡住，跟kbars()呼叫本身的SDK缺陷是同一類問題，但這裡完全沒有逾時保護。
+        改成把合約查詢也搬進executor.submit()裡面，用同一個逾時一起保護——這是
+        dashboard「今日走勢」小圖每30秒卡住近1分鐘都沒完成的根因(TODAY_KBARS_TOTAL_
+        BUDGET_SECONDS那個總預算只在每次呼叫fetch_kbars()之間檢查，如果卡在單一次
+        呼叫「裡面」，那個總預算完全幫不上忙)。"""
+
+        def _call():
+            contract = self.api.Contracts.Stocks[symbol]
+            return self.api.kbars(contract=contract, start=start, end=end)
+
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            future = executor.submit(self.api.kbars, contract=contract, start=start, end=end)
+            future = executor.submit(_call)
             kbars = future.result(timeout=KBARS_TIMEOUT_SECONDS)
         except concurrent.futures.TimeoutError as exc:
             raise ConnectionError(f"{symbol} kbars逾時({KBARS_TIMEOUT_SECONDS}秒未回應)，可能是網路或伺服器問題") from exc
@@ -180,15 +193,30 @@ class ShioajiClient:
         跳過繼續訂閱下一檔——2026-08-20發現：原本任何一檔查不到合約就會讓KeyError直接
         往main()外拋，run_live.py整支process在啟動階段就crash，導致當天29檔股票的
         即時監控全部停擺，只因為其中一檔訂閱失敗。跟fetch_today_kbars()同一種容錯
-        慣例(單一symbol失敗不影響其他symbol)。"""
+        慣例(單一symbol失敗不影響其他symbol)。
+
+        2026-08-26發現fetch_kbars()有同一種SDK缺陷(`self.api.Contracts.Stocks[symbol]`
+        這個合約查詢本身可能無限期卡住，不只是查不到合約這種會馬上拋KeyError的情況)後
+        回頭檢查，這裡也是同一個模式——原本只有try/except接「查不到合約」這種會馬上
+        拋例外的情況，接不住「查詢本身卡住不回應」。同樣用背景執行緒包逾時，卡住的話
+        跳過這一檔繼續訂閱下一檔，不會讓run_live.py整支在啟動階段卡死。"""
 
         @self.api.on_tick_stk_v1()
         def _callback(tick):
             on_tick(tick.code, tick.datetime, float(tick.close), int(tick.volume))
 
         for symbol in symbols:
-            try:
+
+            def _subscribe(symbol=symbol):
                 contract = self.api.Contracts.Stocks[symbol]
                 self.api.subscribe(contract, quote_type=sj.constant.QUOTE_TYPE_TICK)
+
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            try:
+                executor.submit(_subscribe).result(timeout=KBARS_TIMEOUT_SECONDS)
+            except concurrent.futures.TimeoutError:
+                print(f"訂閱{symbol}逾時({KBARS_TIMEOUT_SECONDS}秒未回應)，跳過這一檔")
             except Exception as exc:
                 print(f"訂閱{symbol}失敗，跳過這一檔：{exc}")
+            finally:
+                executor.shutdown(wait=False)  # 不等卡住的背景執行緒結束，避免這裡也跟著卡死

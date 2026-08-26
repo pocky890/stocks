@@ -248,6 +248,54 @@ def test_fetch_kbars_raises_connection_error_when_kbars_call_hangs_past_timeout(
         assert "逾時" in str(exc)
 
 
+class HangingStocksLookup:
+    """模擬Contracts.Stocks[symbol]這個查詢本身卡住不回應(不是kbars()/subscribe()呼叫
+    本身卡住)——2026-08-26發現的第三個卡死點：這個查詢原本寫在逾時保護範圍外面。"""
+
+    def __init__(self, delay: float):
+        self._delay = delay
+
+    def __getitem__(self, symbol):
+        time.sleep(self._delay)
+        return "fake-contract"
+
+
+def test_fetch_kbars_raises_connection_error_when_contract_lookup_hangs(monkeypatch):
+    # 2026-08-26發現的第三個卡死點：不是kbars()呼叫本身卡住(上一個測試那種)，是
+    # self.api.Contracts.Stocks[symbol]這個合約查詢本身卡住——這行原本寫在
+    # executor.submit()外面，完全沒有逾時保護，dashboard「今日走勢」小圖因此每30秒
+    # 卡住將近1分鐘都沒完成。這裡驗證合約查詢也被同一個逾時保護到。
+    client = ShioajiClient(make_config())
+    client.api = types.SimpleNamespace(
+        Contracts=types.SimpleNamespace(Stocks=HangingStocksLookup(delay=1.0)),
+        kbars=lambda contract, start, end: {},
+    )
+    monkeypatch.setattr(shioaji_client_module, "KBARS_TIMEOUT_SECONDS", 0.05)
+
+    try:
+        client.fetch_kbars("2330", start="2026-08-01", end="2026-08-05")
+        assert False, "應該要拋出ConnectionError，不是正常回傳"
+    except ConnectionError as exc:
+        assert "逾時" in str(exc)
+
+
+def test_subscribe_ticks_skips_symbol_when_contract_lookup_hangs(monkeypatch):
+    # 同上，subscribe_ticks()裡的合約查詢也要被逾時保護到，卡住的那一檔跳過、
+    # 不影響其他symbol的訂閱，也不會讓run_live.py整支在啟動階段卡死。
+    subscribed = []
+    client = ShioajiClient(make_config())
+    client.api = types.SimpleNamespace(
+        Contracts=types.SimpleNamespace(Stocks=HangingStocksLookup(delay=1.0)),
+        subscribe=lambda contract, quote_type: subscribed.append(contract),
+        on_tick_stk_v1=lambda: (lambda fn: fn),
+    )
+    monkeypatch.setattr(shioaji_client_module, "KBARS_TIMEOUT_SECONDS", 0.05)
+
+    client.subscribe_ticks(["2330"], on_tick=lambda *a: None)
+
+    assert subscribed == [], "合約查詢卡住逾時，這一檔該被跳過，不會訂閱成功"
+
+
 def test_subscribe_ticks_skips_symbol_with_missing_contract_but_subscribes_rest():
     # 2026-08-20發現：run_live.py啟動時整支crash，查出來是Contracts.Stocks查不到某支
     # 股票的合約(KeyError)，原本沒有任何try/except，導致當天29檔股票的即時監控全部
