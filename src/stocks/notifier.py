@@ -58,7 +58,11 @@ def _format_ma_group(periods: list[int]) -> str:
 def _trend_text(daily_close: pd.Series) -> str:
     """現價站上/跌破哪幾條均線——跟其他checklist項目不一樣，這是「當下狀態」不是
     「剛剛觸發的事件」，所以不計入「觸發訊號n項」，獨立一行呈現。資料不足(例如新股票
-    還沒有60天歷史)就回傳空字串，呼叫端自己決定要不要印這一行。"""
+    還沒有60天歷史)就回傳空字串，呼叫端自己決定要不要印這一行。
+
+    站上/跌破兩類各自換行顯示(2026-08-26改的，之前是「站上5、10日線、月線、跌破季線」
+    全部擠在同一行用「、」隔開，均線數量一多分不清楚哪些是站上、哪些是跌破)。只有一類
+    的時候(例如全部均線都站上，沒有任何一條跌破)自然只有一行，不會多印一行空的。"""
     ma_values = {p: sma(daily_close, p).iloc[-1] for p in _MA_PERIODS}
     valid = {p: v for p, v in ma_values.items() if not pd.isna(v)}
     if not valid:
@@ -70,10 +74,10 @@ def _trend_text(daily_close: pd.Series) -> str:
 
     parts = []
     if above:
-        parts.append(f"站上{_format_ma_group(above)}")
+        parts.append(f"站上：{_format_ma_group(above)}")
     if below:
-        parts.append(f"跌破{_format_ma_group(below)}")
-    return "、".join(parts)
+        parts.append(f"跌破：{_format_ma_group(below)}")
+    return "\n".join(parts)
 
 
 def _format_signal_line(e: SignalEvent, entry) -> str:
@@ -159,7 +163,7 @@ def notify_symbol_signals(
 
     trend = _trend_text(daily_bars["close"]) if not daily_bars.empty else ""
     if trend:
-        lines += ["", f"📈 趨勢：{trend}"]
+        lines += ["", "📈 趨勢：", trend]
 
     return send_message(config.telegram_bot_token, config.telegram_chat_id, "\n".join(lines))
 

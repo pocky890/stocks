@@ -138,14 +138,32 @@ def test_notify_symbol_signals_sends_nothing_for_empty_events(captured_calls):
 
 def test_notify_symbol_signals_includes_trend_line_when_daily_bars_available(captured_calls):
     """趨勢(站上/跌破哪些均線)是daily_bars隨時能算的當下狀態，不是編造的分數，
-    所以額外加一行，格式跟以前dashboard的多空排列欄位一致(月線=20日,季線=60日)。"""
+    所以額外加一行，格式跟以前dashboard的多空排列欄位一致(月線=20日,季線=60日)。
+    全部站上、沒有任何一條跌破時，只印「站上：」這一行，不會多印一行空的「跌破：」。"""
     config = make_config()
     uptrend = make_daily_bars([100 + i * 0.5 for i in range(70)])  # 持續上漲70天，現價必然站上所有均線
     events = [make_event("atr_breakout", Direction.BUY, "創20日新高突破，ATR停損 580.00")]
     notify_symbol_signals(config, "2330", "台積電", events, uptrend)
 
     text = captured_calls[0]["data"]["text"]
-    assert "📈 趨勢：站上5、10日線、月、季線" in text
+    assert "📈 趨勢：\n站上：5、10日線、月、季線" in text
+    assert "跌破" not in text
+
+
+def test_notify_symbol_signals_puts_above_and_below_ma_groups_on_separate_lines(captured_calls):
+    # 2026-08-26使用者要求：站上/跌破混在同一行用「、」隔開不好讀，改成各自一行。
+    config = make_config()
+    # 前段80天強力上漲(季線被拉得比現價低，現價還在季線之上)，最後5天溫和拉回(短天期
+    # 均線反應快、都被拉到現價之上)，同一次通知同時出現站上季線、跌破5/10/月線兩類。
+    closes = [100 + i * 1.0 for i in range(80)] + [175, 170, 165, 160, 155]
+    bars = make_daily_bars(closes)
+    events = [make_event("atr_breakout", Direction.SELL, "跌破移動停損")]
+    notify_symbol_signals(config, "2330", "台積電", events, bars)
+
+    text = captured_calls[0]["data"]["text"]
+    assert "站上：季線" in text
+    assert "跌破：5、10日線、月線" in text
+    assert text.index("站上：") < text.index("跌破："), "站上該排在跌破前面"
 
 
 def test_notify_symbol_signals_omits_trend_line_when_daily_bars_missing(captured_calls):
