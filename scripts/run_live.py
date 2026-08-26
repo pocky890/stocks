@@ -77,6 +77,17 @@ INTRADAY_STRATEGIES = set(STRATEGY_REGISTRY) - DAILY_CONCEPT_STRATEGIES  # 日�
 # 用真正的日K。
 INTRADAY_LIVE_STRATEGIES = {"price_alert"}
 
+# 2026-08-26使用者發現：candlestick_pattern盤中每5分鐘用「還沒收完的partial K棒」重新
+# 判斷型態，早上partial K棒看起來成立的型態，收盤前價格繼續變動很可能就不成立了(K線型態
+# 是整根K棒收完後才確定的形狀，不像均線交叉/突破那種「有沒有穿越過某個水準」的事實型
+# 判斷，partial資料一樣可靠)。改成只在REMINDER_CHECK_HHMM(13:20，離收盤剩10分鐘，K棒
+# 形狀幾乎定案)評估一次，不再逐5分鐘重複判斷——見下面REMINDER_CHECK_HHMM那個if區塊。
+# 這支策略的25%移動停損也一併延後到13:20才檢查：停損純粹比價格，盤中隨時偵測理論上更好
+# (拖到13:20才發現已跌破停損，虧損會多放大幾小時)，但停損邏輯目前跟型態判斷寫在同一個
+# evaluate()函式裡，拆開會讓策略程式碼複雜不少，使用者2026-08-26權衡後接受這個代價換取
+# 實作簡單。
+DEFERRED_TO_CLOSE_STRATEGIES = {"candlestick_pattern"}
+
 # 2026-08-14使用者要求：盤中觸發的通知不代表使用者當下就會照做(可能沒看到/決定先觀望)，
 # 系統本身也沒有真的下單、不知道使用者實際上有沒有處理——所以13:20固定再檢查一次「今天
 # 通知過的訊號，現在的方向是不是還一樣」(BUY:現價還在觸發價之上；SELL:現價還在觸發價
@@ -272,7 +283,7 @@ def main():
         for symbol in watchlist:
             with connect(config.db_path) as conn:
                 daily_bars_with_today = build_daily_bars_with_today(conn, symbol, client)
-                skip = INTRADAY_STRATEGIES | set(get_disabled_strategies(conn, symbol))
+                skip = INTRADAY_STRATEGIES | DEFERRED_TO_CLOSE_STRATEGIES | set(get_disabled_strategies(conn, symbol))
                 raw_events = evaluate_all(
                     symbol, daily_bars_with_today, config.strategy_params, tier=Tier.REALTIME, skip_strategies=skip
                 )
@@ -381,6 +392,50 @@ def main():
                 if resolved:
                     notify_resolved(config, symbol, symbol_names.get(symbol, ""), resolved, current_price, entry_events)
                     print(f"  {symbol} {bucket_end.strftime('%H:%M')} 通知 {len(resolved)} 個已解除的訊號")
+
+        if bucket_end.strftime("%H:%M") == REMINDER_CHECK_HHMM and DEFERRED_TO_CLOSE_STRATEGIES:
+            # DEFERRED_TO_CLOSE_STRATEGIES(見該常數說明)在這裡才第一次評估——刻意放在上面
+            # 「提醒還沒解除的舊訊號」那個迴圈之後執行：這裡新寫入的signal_events如果放在
+            # 前面，會被上面那個迴圈的todays_rows查詢(篩NOTIFIABLE_STRATEGIES，candlestick_
+            # pattern也算在內)誤抓進去，變成同一筆訊號被notify_symbol_signals跟
+            # notify_reminder各通知一次。
+            for symbol in watchlist:
+                with connect(config.db_path) as conn:
+                    daily_bars_with_today = build_daily_bars_with_today(conn, symbol, client)
+                    skip = (set(STRATEGY_REGISTRY) - DEFERRED_TO_CLOSE_STRATEGIES) | set(get_disabled_strategies(conn, symbol))
+                    raw_events = evaluate_all(
+                        symbol, daily_bars_with_today, config.strategy_params, tier=Tier.REALTIME, skip_strategies=skip
+                    )
+                    events = [replace(e, ts=now) for e in raw_events if e.ts.date() == now.date()]
+                    new_events = insert_signal_events(conn, events)
+                    circuit_allowed_events = [
+                        e
+                        for e in new_events
+                        if e.direction != Direction.BUY
+                        or e.strategy in CIRCUIT_BREAKER_EXEMPT_STRATEGIES
+                        or not is_buy_suppressed(
+                            symbol, industry_codes, circuit_breaker_state, daily_bars_with_today, config.circuit_breaker_own_ma_period
+                        )
+                    ]
+                if circuit_allowed_events:
+                    with connect(config.db_path) as conn:
+                        daily_bars = bars_to_dataframe(fetch_bars_daily(conn, symbol), ts_field="date")
+                        ex_dividend_dates = {r["ex_date"] for r in fetch_ex_dividend_schedule(conn, symbol)}
+                        entry_events = {
+                            e.strategy: find_last_entry_event(conn, symbol, e.strategy)
+                            for e in circuit_allowed_events
+                            if e.direction == Direction.SELL
+                        }
+                    notify_symbol_signals(
+                        config,
+                        symbol,
+                        symbol_names.get(symbol, ""),
+                        circuit_allowed_events,
+                        daily_bars,
+                        ex_dividend_dates,
+                        entry_events,
+                    )
+                    print(f"  {symbol} {bucket_end.strftime('%H:%M')} 觸發 {len(circuit_allowed_events)} 個訊號(收盤前才評估)")
 
     client.disconnect()
     print("收盤，連線已關閉")
