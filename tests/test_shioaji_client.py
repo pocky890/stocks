@@ -197,6 +197,34 @@ def test_fetch_today_kbars_skips_symbols_that_fail_but_keeps_others():
     assert list(result.keys()) == ["2330"], "the failing symbol and the empty-bars symbol are both dropped"
 
 
+def test_fetch_today_kbars_stops_once_total_budget_exceeded(monkeypatch):
+    # 2026-08-26發現：即使每一檔的KBARS_TIMEOUT_SECONDS各自都有上限，fetch_today_kbars()
+    # 逐檔sequential呼叫整個觀察清單(28~29檔)的總耗時完全沒有上限，最差情況(多檔連線
+    # 品質差或某支股票停止交易導致遲遲不回應，例如6696)要等將近10分鐘，跟dashboard
+    # 每30秒就要刷新一次的節奏完全對不上，使用者實測感受是「整個dashboard卡住」。這裡
+    # 驗證超過TODAY_KBARS_TOTAL_BUDGET_SECONDS後，還沒抓到的symbol會被直接放棄，不再
+    # 逐檔硬等到底。
+    client = ShioajiClient(make_config())
+    monkeypatch.setattr(shioaji_client_module, "TODAY_KBARS_TOTAL_BUDGET_SECONDS", 10)
+
+    clock = {"now": 0.0}
+    monkeypatch.setattr(shioaji_client_module.time, "monotonic", lambda: clock["now"])
+
+    calls = []
+
+    def fake_fetch_kbars(symbol, start, end):
+        calls.append(symbol)
+        clock["now"] += 6  # 每檔假裝花6秒，兩檔後(12秒)就超過10秒預算
+        return [{"fake": "bar"}]
+
+    client.fetch_kbars = fake_fetch_kbars
+
+    result = client.fetch_today_kbars(["2330", "2317", "3189", "6696"])
+
+    assert calls == ["2330", "2317"], "第三檔開始前累計耗時已經超過預算，該直接放棄，不再繼續嘗試"
+    assert list(result.keys()) == ["2330", "2317"]
+
+
 def test_fetch_kbars_raises_connection_error_when_kbars_call_hangs_past_timeout(monkeypatch):
     # 2026-08-17發現的第二個卡死點：修完login()逾時後dashboard仍然完全卡死，查證是
     # fetch_today_kbars()逐檔呼叫kbars()這裡沒有任何逾時保護——同一種SDK缺陷，這裡驗證

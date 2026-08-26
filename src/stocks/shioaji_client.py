@@ -28,6 +28,16 @@ KBARS_TIMEOUT_SECONDS = 20  # sj.Shioaji.kbars()文件上寫timeout=30000ms有�
 # 一次，只要其中一檔卡住不回應，原本只有except Exception接不到「根本沒有拋例外」的
 # 無限期卡住，會讓整個session(進而讓看到同一個process的所有使用者)卡死。同樣用背景
 # 執行緒包一層逾時當保險，不能只信任SDK自己回報的timeout數字。
+TODAY_KBARS_TOTAL_BUDGET_SECONDS = 25  # 2026-08-26發現：上面的KBARS_TIMEOUT_SECONDS只
+# 保護「單一symbol」不會無限期卡住，但fetch_today_kbars()是逐檔sequential呼叫整個
+# 觀察清單(28~29檔)，即使每一檔都各自有20秒上限，最差情況(Shioaji連線品質差、多檔
+# 同時逾時，或某支股票剛好停止交易導致kbars()對它遲遲不回應才逾時，例如6696仁新)
+# 加總起來可能要等將近10分鐘(29×20秒)，跟dashboard每30秒就要刷新一次的節奏完全對不上，
+# 使用者實測感受就是「整個畫面卡住出不來」。這裡加一個逐檔迴圈開始前檢查的總預算，
+# 超過預算就直接放棄還沒抓到的symbol(當作沒有盤中資料，跟正常查不到資料時同一種優雅
+# 降級，呼叫端build_overview_row_for_symbol/今日走勢小圖本來就有處理「這檔沒有intraday
+# 資料」的分支)，不再逐檔硬等到底——把整個dashboard最差情況卡住的時間從近10分鐘壓到
+# 25秒(還可能加上正在進行中那一檔剩餘的最多20秒逾時，兩者不精確疊加，但數量級大幅改善)。
 
 
 class ShioajiClient:
@@ -142,10 +152,17 @@ class ShioajiClient:
     def fetch_today_kbars(self, symbols: list[str]) -> dict[str, list[Bar]]:
         """給dashboard「今日走勢」小圖用：現場抓觀察清單這幾檔股票當天的分K，不用等
         run_live.py整天掛著累積。symbols是觀察清單(個位數)，不是全市場，每次dashboard
-        載入現場抓可以接受。單一symbol抓失敗(例如代號打錯)跳過，不影響其他symbol。"""
+        載入現場抓可以接受。單一symbol抓失敗(例如代號打錯)跳過，不影響其他symbol。
+
+        逐檔開始前檢查累計耗時有沒有超過TODAY_KBARS_TOTAL_BUDGET_SECONDS(見該常數
+        說明)，超過就直接放棄還沒抓到的symbol，不再逐檔硬等——這些symbol這一輪就當作
+        沒有盤中資料，呼叫端本來就有處理這個情況的分支，下一次30秒刷新會再試一次。"""
         today = datetime.now().strftime("%Y-%m-%d")
         result = {}
+        started_at = time.monotonic()
         for symbol in symbols:
+            if time.monotonic() - started_at > TODAY_KBARS_TOTAL_BUDGET_SECONDS:
+                break
             try:
                 bars = self.fetch_kbars(symbol, start=today, end=today)
             except Exception:
