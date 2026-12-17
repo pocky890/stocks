@@ -212,15 +212,6 @@
     ]
   },
   {
-    "code": "6903",
-    "name": "巨漢",
-    "market": "TPEx",
-    "sort_order": 28,
-    "groups": [
-      "隊長"
-    ]
-  },
-  {
     "code": "7769",
     "name": "鴻勁",
     "market": "TWSE",
@@ -239,28 +230,19 @@
     ]
   },
   {
-    "code": "3595",
-    "name": "山太士",
-    "market": "TPEx",
-    "sort_order": 31,
-    "groups": [
-      "隊長"
-    ]
-  },
-  {
-    "code": "6640",
-    "name": "均華",
-    "market": "TPEx",
-    "sort_order": 32,
-    "groups": [
-      "隊長"
-    ]
-  },
-  {
     "code": "6696",
     "name": "仁新",
     "market": "TPEx",
     "sort_order": 56,
+    "groups": [
+      "隊長"
+    ]
+  },
+  {
+    "code": "3026",
+    "name": "禾伸堂",
+    "market": "TWSE",
+    "sort_order": 60,
     "groups": [
       "隊長"
     ]
