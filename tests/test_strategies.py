@@ -478,6 +478,23 @@ def test_trend_following_enters_on_ma_alignment_plus_volume_and_exits_on_ma_brea
     assert buy.ts < sell.ts
 
 
+def test_trend_following_require_up_day_blocks_entry_on_down_day():
+    # 前5天持平建立均線基準，接著漲兩天(20/22)但量能還沒滿足門檻，第8天(21.5)雖然收盤
+    # 比前一天(22)還低(下跌)，但均線排列/量能條件剛好在這天才首次成立(edge)——沒有
+    # require_up_day時會照樣進場，加上require_up_day=True後應該完全不進場。
+    closes = [10, 10, 10, 10, 10, 20, 22, 21.5, 10]
+    volumes = [1000, 1000, 1000, 1000, 1000, 1000, 1000, 3000, 1000]
+    bars = make_bars(closes, volumes)
+    params = {"fast": 3, "slow": 5, "volume_avg_period": 3, "atr_period": 2, "atr_multiplier": 2}
+
+    events = TrendFollowingStrategy().evaluate("2330", bars, params)
+    assert len(events) == 2
+    assert events[0].direction == Direction.BUY
+
+    events_filtered = TrendFollowingStrategy().evaluate("2330", bars, {**params, "require_up_day": True})
+    assert events_filtered == []
+
+
 def test_trend_following_stays_flat_generates_no_signal():
     closes = [10] * 8
     bars = make_bars(closes, highs=[11] * 8, lows=[9] * 8)
@@ -713,6 +730,38 @@ def test_golden_cross_rsi_filter_blocks_entry_when_overbought():
     assert "RSI未超買" in buys[0].detail
 
 
+def test_golden_cross_loss_cooldown_blocks_reentry_until_days_elapse():
+    # 2026-09-01使用者質疑：3037欣興跌破移動停損出場、隔天股價繼續破底卻又觸發golden_cross
+    # 重新買進，覺得不合理——根因是stop_mode="pct"完全沒有冷卻機制，6項打分指標都是短線
+    # 落後指標，均線可能還沒跟上股價破底就又重新達標。這裡用score_threshold=3+
+    # loss_cooldown_days=2驗證：停損出場(idx12)後，即使分數在idx13/14仍然達標(用
+    # loss_cooldown_days=0的對照組確認idx13本來就會立刻重新進場)，也要等滿2天才能在
+    # idx15重新進場，不是隔天立刻重新買進。
+    closes = [10, 10, 10, 10, 10, 10, 10, 12, 14, 16, 18, 20, 16, 19, 21, 23, 25]
+    volumes = [1000] * 7 + [3000, 1000, 1000, 1000, 1000, 3000, 1000, 1000, 1000, 1000]
+    bars = make_bars(closes, volumes, highs=[c + 1 for c in closes], lows=[c - 1 for c in closes])
+    bars["foreign_net"] = [0, 0, 0, 0, 50, 50, 50] + [0] * 10
+    bars["trust_net"] = [0] * len(closes)
+    params = {
+        "fast": 3, "mid": 5, "slow": 7, "chip_lookback_days": 5, "high_lookback_days": 5,
+        "volume_avg_period": 3, "score_threshold": 3, "stop_mode": "pct", "stop_pct": 0.15,
+    }
+
+    no_cooldown = GoldenCrossStrategy().evaluate("2330", bars, {**params, "loss_cooldown_days": 0})
+    no_cooldown_buys = [e for e in no_cooldown if e.direction == Direction.BUY]
+    assert len(no_cooldown_buys) == 2 and no_cooldown_buys[1].ts == bars.index[13], (
+        "對照組：沒有冷卻期時，出場隔天分數仍達標就該立刻重新進場"
+    )
+
+    events = GoldenCrossStrategy().evaluate("2330", bars, {**params, "loss_cooldown_days": 2})
+    buys = [e for e in events if e.direction == Direction.BUY]
+    sells = [e for e in events if e.direction == Direction.SELL]
+    assert len(sells) == 1 and sells[0].ts == bars.index[12]
+    assert len(buys) == 2
+    assert buys[0].ts == bars.index[7]
+    assert buys[1].ts == bars.index[15], "冷卻2天：idx13、idx14該被擋下，滿2天後idx15才能重新進場"
+
+
 def test_candlestick_pattern_enters_on_bullish_pattern_and_exits_on_bearish_pattern():
     # 下跌趨勢後接一組刺透線(CDLPIERCING，看漲反轉)在index16觸發BUY，接著一段上漲後
     # 接三根黑烏鴉(CDL3BLACKCROWS，看跌)在index39觸發SELL——兩個型態都先用talib直接
@@ -803,3 +852,96 @@ def test_strategy_label_translates_scaleout_leg_suffix():
     # 要能正確翻成"背離抄底(半倉)"，不是掉回英文鍵值
     assert strategy_label("bullish_divergence(半倉)") == "背離抄底(半倉)"
     assert strategy_label("capitulation_reversal(剩餘半倉)") == "爆量急殺止穩(剩餘半倉)"
+
+
+# ---- 均線破位停損(ma_break_stop)：atr_breakout/chip_momentum/trust_momentum/candlestick_pattern ----
+
+
+def test_atr_breakout_ma_break_stop_exits_before_percent_stop_when_enabled():
+    # 突破後一路上漲到20，再回落：收盤17跌破3日均線(18.67)就出場，但距離高點20只跌15%，
+    # 還遠遠沒碰到50%移動停損——不開ma_break_stop的話整段都不會有出場訊號。
+    closes = [10, 10, 10, 10, 10, 15, 18, 20, 19, 17, 14, 12]
+    bars = make_bars(closes, highs=[c + 1 for c in closes], lows=[c - 1 for c in closes])
+    base = {"donchian_period": 3, "stop_mode": "pct", "stop_pct": 0.5}
+
+    off = ATRBreakoutStrategy().evaluate("2330", bars, base)
+    on = ATRBreakoutStrategy().evaluate("2330", bars, {**base, "ma_break_stop": True, "ma_break_period": 3})
+
+    assert [e.direction for e in off] == [Direction.BUY], "沒開ma_break_stop時，50%停損沒被碰到，不該有出場"
+    assert [e.direction for e in on] == [Direction.BUY, Direction.SELL]
+    assert on[1].price == 17
+    assert "均線破位" in on[1].detail
+
+
+def test_chip_momentum_ma_break_stop_waits_until_price_has_closed_above_the_ma_then_sells_everything():
+    # 外資連3天買超在價格還在下跌、收盤低於3日均線時進場——進場當下就已經「在均線下方」，
+    # 不能因此隔天就被均線破位停損洗掉(站上均線後才啟動)。價格先跌2根、再反彈站上均線，
+    # 最後回落跌破3日均線才出場：從全倉直接出清，同一天兩筆賣出。
+    closes = [20, 19, 18, 17, 16, 15, 14, 13, 12, 13, 15, 17, 19, 21, 20, 18, 16, 14]
+    bars = make_bars(closes)
+    bars["foreign_net"] = [0, 0, 0, 0, 0, 100, 100, 100] + [0] * 10
+    bars["trust_net"] = [0] * len(closes)
+    params = {
+        "entry_mode": "streak", "chip_streak_days": 3, "rsi_period": 3, "stop_mode": "volume_alert_scaleout",
+        "stop_pct": 0.6, "alert_ma_period": 3, "alert_volume_avg_period": 3, "alert_volume_multiplier": 100,
+    }
+
+    off = ChipMomentumStrategy().evaluate("2330", bars, params)
+    on = ChipMomentumStrategy().evaluate("2330", bars, {**params, "ma_break_stop": True, "ma_break_period": 3})
+
+    assert [e.direction for e in off] == [Direction.BUY], "沒開的話，60%停損跟爆量警示都沒觸發，不該有出場"
+    assert on[0].direction == Direction.BUY and on[0].ts == bars.index[7] and on[0].price == 13
+    sells = on[1:]
+    assert len(sells) == 2, "全倉遇到均線破位要把兩半一起出清(兩筆賣出，配對scaleout交易用)"
+    assert sells[0].ts == sells[1].ts == bars.index[15], "要等站上均線後(index9起)再跌破才出場，不是進場隔天就被洗掉"
+    assert sells[0].price == sells[1].price == 18
+    assert "全部出場" in sells[0].detail
+    assert "賣出剩餘一半" in sells[1].detail
+
+
+def test_trust_momentum_ma_break_stop_sells_both_halves_on_the_same_day():
+    closes = [10, 10, 10, 10, 10, 11, 12, 13, 14, 15, 16, 17, 18, 17, 15, 13, 11]
+    bars = make_bars(closes)
+    bars["trust_net"] = [0, 0, 0, 0, 0, 50, 50, 50] + [0] * 9
+    bars["foreign_net"] = [0] * len(closes)
+    params = {
+        "entry_mode": "window10_3", "cum_window_days": 3, "recent_window_days": 3, "recent_min_buy_days": 2,
+        "rsi_period": 3, "rsi_overbought": 101, "stop_mode": "volume_alert_scaleout", "stop_pct": 0.6,
+        "alert_ma_period": 3, "alert_volume_avg_period": 3, "alert_volume_multiplier": 100,
+    }
+
+    off = TrustMomentumStrategy().evaluate("2330", bars, params)
+    on = TrustMomentumStrategy().evaluate("2330", bars, {**params, "ma_break_stop": True, "ma_break_period": 5})
+
+    assert [e.direction for e in off] == [Direction.BUY]
+    assert [e.direction for e in on] == [Direction.BUY, Direction.SELL, Direction.SELL]
+    assert on[1].ts == on[2].ts == bars.index[14]
+    assert on[1].price == on[2].price == 15
+    assert "均線破位" in on[1].detail and "均線破位" in on[2].detail
+
+
+def test_candlestick_pattern_ma_break_stop_exits_before_the_bearish_pattern_shows_up():
+    # 同test_candlestick_pattern_enters_on_bullish_pattern_and_exits_on_bearish_pattern的K棒：
+    # 原本要等三根黑烏鴉(index39，收94)才出場；開了均線破位後，價格從高點124開始回落、
+    # 在index37(收114)就跌破5日均線出場，比型態早兩根K棒。進場(index16，收84)當下在5日均線
+    # 下方，但隔天就反彈站上均線，之後一路上漲，沒有被進場瞬間的「在均線下方」洗掉。
+    opens = [
+        100, 100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 78, 84, 86, 88,
+        90, 92, 94, 96, 98, 100, 102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 115, 105,
+    ]
+    closes = [
+        100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 80, 84, 86, 88, 90,
+        92, 94, 96, 98, 100, 102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 114, 104, 94,
+    ]
+    highs = [max(o, c) + 0.2 for o, c in zip(opens, closes)]
+    lows = [min(o, c) - 0.2 for o, c in zip(opens, closes)]
+    bars = make_bars(closes, opens=opens, highs=highs, lows=lows)
+    params = {"stop_mode": "pct", "stop_pct": 0.30, "ma_break_stop": True, "ma_break_period": 5}
+
+    events = CandlestickPatternStrategy().evaluate("2330", bars, params)
+
+    assert [e.direction for e in events] == [Direction.BUY, Direction.SELL]
+    assert events[0].price == 84
+    assert events[1].price == 114
+    assert events[1].ts == bars.index[37]
+    assert "均線破位" in events[1].detail

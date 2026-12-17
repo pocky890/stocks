@@ -5,6 +5,24 @@ def sma(series: pd.Series, period: int) -> pd.Series:
     return series.rolling(window=period).mean()
 
 
+def ma_break_condition(close: pd.Series, period: int, slow_period: int | None = None) -> pd.Series:
+    """收盤跌破period日均線，或(有給slow_period時)period日均線跌破slow_period日均線
+    (多頭排列瓦解)——策略的「均線破位」出場判斷共用。均線資料還不夠的前幾根回傳False。"""
+    fast = sma(close, period)
+    broken = close < fast
+    if slow_period is not None:
+        broken = broken | (fast < sma(close, slow_period))
+    return broken
+
+
+def ma_break_label(period: int, slow_period: int | None = None) -> str:
+    """ma_break_condition對應的通知文字，例如「收盤跌破20日均線，或20日均線跌破60日均線」。"""
+    text = f"收盤跌破{period}日均線"
+    if slow_period is not None:
+        text += f"，或{period}日均線跌破{slow_period}日均線"
+    return text
+
+
 def rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
     gain = delta.clip(lower=0)

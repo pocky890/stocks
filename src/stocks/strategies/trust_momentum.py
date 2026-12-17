@@ -1,6 +1,6 @@
 import pandas as pd
 
-from stocks.indicators import atr, rolling_avg_volume, rsi, sma
+from stocks.indicators import atr, ma_break_condition, ma_break_label, rolling_avg_volume, rsi, sma
 from stocks.models import Direction, SignalEvent
 
 
@@ -16,6 +16,8 @@ class TrustMomentumStrategy:
     出場條件：
     1. 高檔跌破10日均線(alert_ma_period)且量>1.5倍均量：賣出一半("爆量出貨警示")
     2. 剩餘半倉跌破20%移動停損(stop_pct)
+    3. 收盤跌破20日均線，或20日均線跌破60日均線(ma_break_stop)：全部出場——站上均線後才啟動，
+       進場時已在均線下方不會立刻出場；只適用stop_mode=volume_alert_scaleout
 
     支援模式(回測用)：
     - entry_mode="default"：單一視窗買超天數門檻
@@ -86,6 +88,9 @@ class TrustMomentumStrategy:
         # 很兇的股票上2.22→3.12)，見scripts/backtest_revenue_growth_filter.py。預設
         # False，未啟用。
         revenue_growth_min_pct = params.get("revenue_growth_min_pct", 0.0)
+        ma_break_stop = params.get("ma_break_stop", False)  # 均線破位出場，見class docstring
+        ma_break_period = params.get("ma_break_period", 20)
+        ma_break_slow_period = params.get("ma_break_slow_period", None)
 
         close = bars["close"]
         trust_net = bars["trust_net"].fillna(0)
@@ -127,6 +132,13 @@ class TrustMomentumStrategy:
             avg_vol_alert = rolling_avg_volume(bars["volume"], alert_volume_avg_period)
             volume_alert_condition = (close < ma_alert) & (bars["volume"] > alert_volume_multiplier * avg_vol_alert)
             volume_alert_condition_arr = volume_alert_condition.to_numpy()
+            ma_below_arr = (
+                ma_break_condition(close, ma_break_period, ma_break_slow_period).to_numpy()
+                if ma_break_stop
+                else pd.Series(False, index=index).to_numpy()
+            )
+            ma_break_text = ma_break_label(ma_break_period, ma_break_slow_period)
+            armed = False  # 持有期間收盤站上過均線才啟動均線破位出場
 
             events: list[SignalEvent] = []
             position = 0  # 0=空手, 2=全倉, 1=剩半倉
@@ -142,25 +154,23 @@ class TrustMomentumStrategy:
                 # 出清完的部位要等明天才能重新進場，跟其他策略(atr模式/long_swing等)用elif
                 # 達到的效果一致：停損出場後最快隔天條件還成立就能重新進場，不會卡死。
                 position_before = position
-                if position == 2 and volume_alert_condition_arr[i]:
-                    events.append(
-                        SignalEvent(
-                            symbol,
-                            self.name,
-                            Direction.SELL,
-                            c,
-                            t,
-                            f"跌破{alert_ma_period}日均線且量能>{alert_volume_multiplier}倍均量(爆量出貨警示)，賣出一半",
-                        )
+                if position != 0 and not ma_below_arr[i]:
+                    armed = True
+                ma_break_hit = armed and ma_below_arr[i]
+                if position == 2 and (volume_alert_condition_arr[i] or ma_break_hit):
+                    half_reason = (
+                        f"跌破{alert_ma_period}日均線且量能>{alert_volume_multiplier}倍均量(爆量出貨警示)，賣出一半"
+                        if volume_alert_condition_arr[i]
+                        else f"均線破位停損({ma_break_text})，全部出場"
                     )
+                    events.append(SignalEvent(symbol, self.name, Direction.SELL, c, t, half_reason))
                     position = 1
                     stop = c * (1 - stop_pct)
                 if position == 1:
                     stop = max(stop, c * (1 - stop_pct))
-                    if c < stop:
-                        events.append(
-                            SignalEvent(symbol, self.name, Direction.SELL, c, t, f"跌破{stop_pct * 100:.0f}%移動停損 {stop:.2f}，賣出剩餘一半")
-                        )
+                    if c < stop or ma_break_hit:
+                        rest_reason = f"跌破{stop_pct * 100:.0f}%移動停損 {stop:.2f}" if c < stop else f"均線破位停損({ma_break_text})"
+                        events.append(SignalEvent(symbol, self.name, Direction.SELL, c, t, f"{rest_reason}，賣出剩餘一半"))
                         position = 0
                         stop = None
                         cooldown_remaining = cooldown_days
@@ -178,6 +188,7 @@ class TrustMomentumStrategy:
                         )
                     )
                     position = 2
+                    armed = not ma_below_arr[i]
 
             return events
 

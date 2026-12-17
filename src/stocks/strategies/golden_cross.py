@@ -16,6 +16,15 @@ class GoldenCrossStrategy:
 
     出場條件：
     1. 跌破15%移動停損(stop_pct)，全數出清
+    2. loss_cooldown_days=30：觸發第1點停損出場後30天內不重新進場——打分制的6項指標
+       大多是短線落後指標(MA5>MA20、法人買超等)，股價破底時均線可能還沒跟上，隔天分數
+       照樣可能達標，沒有冷卻期會立刻重新BUY(2026-09-01發現的實際案例：3037欣興跌破
+       停損隔天股價續跌，卻又立刻觸發新的BUY)
+
+    研究參數(預設未啟用)：
+    - exit_on_score_below_threshold：打分掉到score_threshold以下時額外觸發出場——測過
+      反而更差(6項指標裡有幾項每天都在來回跳動，用它當出場條件會大幅增加來回洗價的
+      雜訊交易，見scripts/backtest_golden_cross_score_exit.py)，未採用
 
     支援模式(回測用)：
     - stop_mode="ma_scaleout"：兩階段出場(跌破5日均線且放量先賣一半，再跌破10日均線
@@ -62,6 +71,14 @@ class GoldenCrossStrategy:
         # revenue_growth_min_pct(現行:0.0)。缺資料時當NaN，一律當作「未知不擋」。
         # 見scripts/backtest_revenue_growth_filter.py。預設False，未啟用。
         revenue_growth_min_pct = params.get("revenue_growth_min_pct", 0.0)
+        loss_cooldown_days = params.get("loss_cooldown_days", 0)  # 現行:30(2026-09-01
+        # 使用者質疑3037欣興停損隔天續跌又立刻重新BUY，查證後採用)。跌破移動停損出場後
+        # N天內不重新進場，見scripts/backtest_golden_cross_loss_cooldown.py。函式簽名
+        # 預設值維持0(不冷卻)是為了向後相容，不代表現行行為——實際生效值來自config.json。
+        exit_on_score_below_threshold = params.get("exit_on_score_below_threshold", False)  # 研究
+        # 參數(2026-09-01使用者提議)：打分掉到score_threshold以下時額外觸發出場(跟15%
+        # 移動停損並存，哪個先到用哪個)。預設False，行為不變，見
+        # scripts/backtest_golden_cross_score_exit.py。
 
         close = bars["close"]
         ma_fast = sma(close, fast)
@@ -133,18 +150,22 @@ class GoldenCrossStrategy:
             events: list[SignalEvent] = []
             in_position = False
             stop = None
+            cooldown_remaining = 0
 
             for i, t in enumerate(index):
                 c = close_arr[i]
                 if in_position:
-                    if c < stop:
-                        events.append(
-                            SignalEvent(symbol, self.name, Direction.SELL, c, t, f"跌破{stop_pct * 100:.0f}%移動停損 {stop:.2f}")
-                        )
+                    score_exit = exit_on_score_below_threshold and score_arr[i] < score_threshold
+                    if c < stop or score_exit:
+                        reason = f"打分跌破{score_threshold}分({score_arr[i]}分)，出場" if score_exit and c >= stop else f"跌破{stop_pct * 100:.0f}%移動停損 {stop:.2f}"
+                        events.append(SignalEvent(symbol, self.name, Direction.SELL, c, t, reason))
                         in_position = False
                         stop = None
+                        cooldown_remaining = loss_cooldown_days
                     else:
                         stop = max(stop, c * (1 - stop_pct))
+                elif cooldown_remaining > 0:
+                    cooldown_remaining -= 1
                 elif entry_state_arr[i]:
                     stop = c * (1 - stop_pct)
                     hits = entry_hits(i)

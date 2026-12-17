@@ -11,6 +11,8 @@ class TrendFollowingStrategy:
     1. 20日均線>60日均線
     2. 收盤站上20日均線
     3. 成交量>20日均量(volume_multiplier，現行1倍)
+    4. 當天收盤>前一天收盤(require_up_day，現行:True，過濾進場當天本身就在被摜壓下跌的
+       訊號，即使均線/量能條件都成立)
 
     出場條件：
     1. 收盤跌破20日均線，或
@@ -58,6 +60,16 @@ class TrendFollowingStrategy:
         # True那天才觸發) 或 "level"(條件當天成立就觸發，不要求邊緣)——已用
         # scripts/backtest_trend_following_entry_trigger.py驗證過是no-op(加總報酬幾乎沒差)，
         # 不需要改成level，保留參數供其他情境測試用。
+        require_up_day = params.get("require_up_day", False)  # 現行:True——使用者發現6531
+        # 2026-09-03那筆進場當天其實是根K(open967>close912)，隔天就因20MA跌破60MA出場，
+        # 質疑進場當天本身在下跌會不會是雜訊訊號。用
+        # scripts/backtest_trend_following_bullish_candle_filter.py驗證過「收盤>前一天
+        # 收盤」這個較寬鬆的定義(相對於「收盤>當天開盤」)：10年筆數-11%、加總報酬-6%、
+        # 獲利因子2.73→2.80、最大回撤收斂6%；2026YTD筆數-15%、加總報酬-8%、獲利因子
+        # 2.97→3.09、回撤收斂18%——同方向的頻率換品質取捨，代價比「收盤>當天開盤」
+        # (10年總報酬-23%)小很多，採用為預設。逐檔看效果不是均勻分散但方向多數正面：
+        # 3595山太士(這支策略貢獻最大的一檔)獲利因子10.60→11.91、2330台積電2.66→3.22、
+        # 2308台達電3.01→3.45都提升，3141晶宏/3189景碩等少數幾檔略降。
 
         close = bars["close"]
         ma_fast = sma(close, fast)
@@ -66,6 +78,8 @@ class TrendFollowingStrategy:
         atr_value = atr(bars["high"], bars["low"], close, atr_period)
 
         entry_condition = (ma_fast > ma_slow) & (close > ma_fast) & (bars["volume"] > volume_multiplier * avg_volume)
+        if require_up_day:
+            entry_condition = entry_condition & (close > close.shift(1))
         if entry_trigger == "level":
             entry_edge = entry_condition
         else:

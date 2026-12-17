@@ -313,6 +313,30 @@ def test_subscribe_ticks_skips_symbol_with_missing_contract_but_subscribes_rest(
     assert subscribed == ["contract-2330", "contract-2317"], "查不到合約的6696該被跳過，不影響其他兩檔訂閱"
 
 
+def test_subscribe_ticks_callback_forwards_total_volume_not_single_tick_volume():
+    # 2026-09-09發現：原本傳給呼叫端的是tick.volume(這一筆成交的單筆量)，呼叫端自己
+    # 累加，漏接一筆tick那筆量就永遠消失。改傳tick.total_volume(交易所算好的今天
+    # 累計總量)，讓呼叫端改用前後差值計算——這裡驗證callback真的是轉發total_volume，
+    # 不是volume(刻意讓兩個值不同，volume=1不會被誤認成total_volume=999)。
+    captured = {}
+    client = ShioajiClient(make_config())
+    client.api = types.SimpleNamespace(
+        Contracts=types.SimpleNamespace(Stocks={"2330": "contract-2330"}),
+        subscribe=lambda contract, quote_type: None,
+        on_tick_stk_v1=lambda: (lambda fn: captured.setdefault("callback", fn) or fn),
+    )
+
+    received = []
+    client.subscribe_ticks(["2330"], on_tick=lambda *args: received.append(args))
+
+    fake_tick = types.SimpleNamespace(
+        code="2330", datetime=datetime(2026, 1, 5, 9, 30), close=105.5, volume=1, total_volume=999
+    )
+    captured["callback"](fake_tick)
+
+    assert received == [("2330", datetime(2026, 1, 5, 9, 30), 105.5, 999)]
+
+
 def test_fetch_kbars_parses_per_symbol_history_into_bars():
     client = ShioajiClient(make_config())
     fake_kbars = {

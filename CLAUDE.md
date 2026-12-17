@@ -1219,3 +1219,196 @@ S4U登入設定重置回預設，見2026-08-17那則S4U相關記錄)。
 `6696`也有類似的價格斷層(或之後任何股票除權除息後出現類似斷層)，直接對那支股票重跑
 `detect_market_and_fetch_bars(code, period="10y")`整批覆蓋寫入即可(yfinance會自動
 把整段歷史調整到最新的除權除息基準，不用自己算調整係數)。
+
+## 2026-09-01：golden_cross加loss_cooldown_days=30，出場改用分數判斷測過但沒用
+
+起因是使用者發現3037欣興跌破移動停損出場(8/31跌停鎖死999)、隔天(9/1)股價續跌到942卻又
+立刻觸發新的golden_cross買進——查證是`stop_mode="pct"`完全沒有冷卻機制，打分制的6項
+指標(MA5>MA20等)大多是短線落後指標，股價破底時均線可能還沒跟上，隔天分數照樣可能
+達標就重新BUY。
+
+**已採用：`config.json`的`golden_cross`加上`loss_cooldown_days: 30`**(跌破停損出場後
+30天內不重新進場，跟`capitulation_reversal`的`loss_cooldown_days`同一套機制)——
+`scripts/backtest_golden_cross_loss_cooldown.py`測過5/10/20/30/60天，全觀察清單10年+
+2026YTD兩個時間窗口一致在30天最好：10年獲利因子3.64→4.96、最大回撤-314.4→-180.8
+(收斂42%)、總報酬只小輸12%；YTD獲利因子2.34→5.97、總報酬幾乎打平(767.0→755.8)。
+60天冷卻太久，兩個窗口都變差。也測過「冷卻30天+停損收緊到10%」，比單獨冷卻30天
+(維持15%停損不動)明顯更差(10年獲利因子4.96→3.73)，不採用——收緊停損本身單獨測就先
+讓正常回檔被洗出場、變成雜訊增加，不是往好的方向疊加。
+
+**測過沒採用**：出場改成「打分跌破score_threshold(5分)」取代或搭配15%移動停損
+(`exit_on_score_below_threshold`，已寫進程式碼但預設False)——6項指標裡有幾項
+(成交量>均量、RSI<70)幾乎每天都在來回跳動，用它當出場條件讓同一支股票一路頻繁
+「達標買進→隔天分數掉出場→後天又達標買進」，10年交易筆數從466筆暴增到2114筆，
+勝率跟獲利因子雙雙下滑(3.64→2.01)，兩個時間窗口都變差，見
+`scripts/backtest_golden_cross_score_exit.py`。
+
+已重跑`recompute_strategy_selection.py`，29檔股票排除清單沒有變化。
+
+## 2026-09-01：run_live.py的tick累加成交量備援在連線大範圍不穩時仍會失真，加合理性檢查
+
+上一則3037的案例往下追，使用者發現同一天3189景碩/6640均華的`trend_following`訊號
+明明成立(收盤後用官方資料重新評估確認)，但盤中完全沒有推播。查`logs/run_live.log`
+發現當天Shioaji反覆斷線重連(22次)、資料查詢大量失敗(338次)，比平常嚴重很多。
+
+`build_today_bar()`([run_live.py](scripts/run_live.py:141))本來就有2026-08-19修過的
+機制：官方`kbars()`查詢優先，失敗才退回tick累加(tick累加在斷線空窗期會漏接，是已知
+會失真的備援)。但這次連`kbars()`本身也頻繁失敗，逼系統整天都在用失真的tick累加——
+實測3189/6640當天tick累加量能分別只有官方真實量能的**0.2%/0.17%**，導致`trend_
+following`的「成交量>均量」整天判斷為False，訊號從未生成。
+
+**已修正**：`build_today_bar()`新增`recent_avg_volume`參數，退回tick累加時額外做一次
+合理性檢查——用「近20日均量*今天已經過的交易時間佔比(09:00~13:30)」當預期基準，
+tick累加量能低於這個基準的5%(`MIN_TODAY_VOLUME_RATIO`，留20倍安全邊際，抓的是
+3189/6640這種500倍量級的離譜異常，不會誤判單純「今天量縮」或「開盤沒多久量本來就低」
+的正常情況)就回傳`None`——`build_daily_bars_with_today()`收到`None`會退回只用歷史
+資料(不含今天)，寧可這次評估先跳過，也不要拿失真的量能誤判「量能條件不成立」卡住
+整天。官方`kbars()`查詢成功時的資料一律信任，不做這個檢查。
+
+`build_daily_bars_with_today()`已改成傳入`history["volume"].tail(20).mean()`當基準。
+新增`tests/test_run_live.py`兩個測試(離譜偏低該被拒絕、開盤沒多久量能本來就低不該被
+誤判)，363個單元測試全過。這個修正只影響「kbars()失敗+連線不穩」這個罕見組合下的
+行為，正常連線穩定的日子完全不受影響。
+
+## 2026-09-08：trend_following新增require_up_day(進場當天收盤>前一天收盤)
+
+起因是使用者發現6531愛普2026-09-03的`trend_following`進場，當天其實是根K(open967>
+close912)，隔天20日均線就跌破60日均線出場(見前面golden_cross那類「進場當天已經在
+被摜壓」的同一種疑慮)。質疑加一道「進場當天收紅K」的濾網能不能濾掉這種訊號。
+
+用`scripts/backtest_trend_following_bullish_candle_filter.py`事後過濾BUY事件(不改動
+策略檔案，跟`backtest_revenue_growth_filter.py`同一種驗證手法)，測了兩種「收紅」定義
+(使用者原話沒有指定是哪一種)：
+- **當天陽線(close>open)**：10年筆數-22%、加總報酬-23%(7377.4→5659.4)、獲利因子
+  2.73→2.69(幾乎沒變)、回撤收斂20%；YTD筆數-25%、加總報酬-15%、獲利因子2.97→3.24、
+  回撤收斂25%。
+- **當天收漲(close>前一天close)**：10年筆數-11%、加總報酬-6%(7377.4→6943.6)、獲利
+  因子2.73→2.80、回撤收斂6%；YTD筆數-15%、加總報酬-8%、獲利因子2.97→3.09、回撤收斂
+  18%。
+
+兩種定義同方向(頻率換品質)，但「收漲」代價明顯比「收紅」小很多，使用者選擇採用
+**收漲(close>前一天close)**。逐檔看效果不是均勻分散但多數正面：3595山太士(這支策略
+貢獻最大的一檔)獲利因子10.60→11.91、2330台積電2.66→3.22、2308台達電3.01→3.45都
+提升，3141晶宏/3189景碩等少數幾檔略降。
+
+**已採用**：`src/stocks/strategies/trend_following.py`新增`require_up_day`參數(程式碼
+預設False，`config.json`設為`true`)，進場條件從3項加到4項(20MA>60MA、站上20MA、
+爆量、收盤>前一天收盤)。新增`tests/test_strategies.py`的
+`test_trend_following_require_up_day_blocks_entry_on_down_day`測試(用一個「均線/量能
+條件剛好在下跌日才首次成立」的案例，驗證不開啟時會進場、開啟後完全不進場)，364個
+單元測試全過。已重跑`recompute_strategy_selection.py`——**這次28檔股票的排除清單
+完全沒有變化**(所有股票的`trend_following`交易筆數雖然減少，但沒有任何一檔因此跨過
+5筆的排除門檻)。
+
+## 2026-09-09：6491晶碩9/8跌破20日均線完全沒收到通知，查出盤中tick量能加總本身
+有先天缺陷——改用total_volume取代自己累加
+
+使用者發現6531的9/7「賣出訊號已解除」通知後，質疑「6491隔天(9/8)好像也跌破了，怎麼
+沒收到通知」。查證後確認：用現行策略參數對`bars_daily`確認資料重算，9/8收盤(376.0)
+確實跌破20日均線(377.2)，是一筆全新、獨立的SELL(9/7收盤379.5其實沒有真的跌破，
+是盤中09:45短暫探到377才觸發、後來收盤前又回升，13:20的「已解除」通知說的就是那筆)。
+但`signal_events`跟`logs/run_live.log`裡9/8整天完全沒有6491的任何紀錄——盤中監控
+從頭到尾都沒偵測到這筆。
+
+**根因跟量能有關，但不是2026-09-01那次修的「連線不穩時退回tick累加」問題本身，是
+tick累加這個備援機制的設計就有先天缺陷**：[shioaji_client.py](src/stocks/shioaji_client.py)
+原本的tick callback只轉發`tick.volume`(這一筆成交的單筆量)，交給
+[bar_aggregator.py](src/stocks/bar_aggregator.py)的`BarAggregator`自己把收到的每筆
+tick累加——只要漏接任何一筆tick(連線短暫延遲、reconnect空窗)，那筆的量就永遠消失，
+沒辦法自動校正。查`bars_5min`發現6491這天用tick累加出來的量能到收盤只有315股，官方
+量能(`bars_daily`)卻是123,125股，只有0.26%——比2026-09-01記錄的3189/6640(0.2%/
+0.17%)還誇張，而且**這次連線全天沒有任何斷線紀錄**，代表根因不是「連線不穩偶爾漏接」，
+是這支股票本身當天真實成交筆數就很少(全天大概一百多張)，只要漏接其中幾筆，累加出來
+的總量就會差到離譜——`MIN_TODAY_VOLUME_RATIO`(2026-09-01加的5%合理性檢查)因此判定
+「這天不可信」直接把整根K棒(不只是量能，連收盤價一起)丟掉不評估，導致`trend_following`
+整天都只看得到9/7以前的舊資料，完全沒機會發現9/8已經跌破均線。
+
+查`shioaji`套件的`TickSTKv1`結構(`.venv/Lib/site-packages/shioaji/_core.pyi`)發現
+每筆tick其實還帶了`total_volume`——交易所自己算好的「今天累計到目前為止」總量，不是
+我們自己加總的。這個欄位天生對漏接免疫：就算中間漏接幾筆tick，只要之後還有任何一筆
+新tick進來，它的`total_volume`本身就是正確的最新累計值，用「這次收到的total_volume
+減掉上次記住的total_volume」當作這段時間的量，差值一樣正確，不會被漏接的空窗拖累。
+
+**已採用**：
+- `shioaji_client.py`的tick callback改傳`tick.total_volume`(原本傳`tick.volume`)。
+- `bar_aggregator.py`的`BarAggregator`新增`_last_total_volume`(每個symbol記住上次
+  收工時的累計值)，`flush_bucket()`的量能改成「這個bucket最後一筆tick的total_volume
+  減掉上一次記住的total_volume」，不再自己加總每筆tick的單筆量。
+- 新增`tests/test_bar_aggregator.py`的
+  `test_flush_bucket_volume_unaffected_by_missed_ticks_between_buckets`(故意跳過
+  中間應該存在的tick，模擬漏接，驗證量能還是抓得到完整差值)，`tests/
+  test_shioaji_client.py`的
+  `test_subscribe_ticks_callback_forwards_total_volume_not_single_tick_volume`
+  (驗證callback轉發的是`total_volume`不是`volume`，兩個值刻意設不同避免誤判)。
+  既有的`test_bar_aggregator.py`兩個測試也同步改成用遞增的累計值。366個單元測試
+  全過。
+- 這次沒有動`MIN_TODAY_VOLUME_RATIO`那道5%合理性檢查——理論上換成`total_volume`
+  之後這道檢查應該很少再被觸發(因為量能不會再無故失真)，但檢查本身留著沒有壞處，
+  之後如果發現這道檢查已經完全沒用到，可以考慮拿掉或觀察一陣子再說，這次沒有做這個
+  判斷。
+- 這是資料收集層的修正，不影響任何策略的進出場邏輯或`config.json`參數，不需要重跑
+  `recompute_strategy_selection.py`。
+
+## 2026-12-16：盤中不再推播策略訊號，只在13:20收盤前評估並通知一次
+
+使用者要求「盤中訊號不要再提醒我了，直接給我收盤前的通知就好」。`scripts/run_live.py`
+原本每個5分K都用「歷史日線+今天partial日K」重新評估全部NOTIFIABLE_STRATEGIES並即時
+推播(同方向一天一次)，13:20再補「還沒解除/已解除」提醒；現在改成：
+- 5分K迴圈照常累積`bars_5min`、寫心跳、跑`price_alert`(本來就不在NOTIFIABLE，不推播)，
+  但**NOTIFIABLE_STRATEGIES只在`CLOSE_CHECK_HHMM`(13:20)那一個bucket評估一次**，
+  有新觸發的訊號(經斷路器過濾後)就通知，一天最多一次。
+- 拿掉的東西：每tick評估、`notified_direction_today`同方向節流、13:20的
+  `notify_reminder`/`notify_resolved`區塊、`DEFERRED_TO_CLOSE_STRATEGIES`(candlestick_
+  pattern原本獨立延後到13:20，現在跟其他策略一起，不需要特例)。`notifier.py`的
+  `notify_reminder`/`notify_resolved`函式跟`tests/test_notifier.py`對應測試還留著，
+  `run_live.py`已經不再呼叫它們。
+
+**已知風險(單次評估的代價)**：13:20這一格如果剛好Shioaji斷線(`ensure_connected()`
+失敗)、或`run_live.py`在13:20之後才啟動(開機太晚)，當天就完全沒有策略通知——
+`run_batch.py`收盤後不會補評估觀察清單的NOTIFIABLE策略。心跳監控
+(`check_run_live_heartbeat.py`)只能抓到「process整支沒在跑」，抓不到這兩種情況。
+
+## 2026-12-16：四支策略加均線破位停損(ma_break_stop)，已在config.json啟用
+
+起因是檢討2026下半年崩盤(整個觀察清單9/16~12/15平均-35%，10/7見高點後回落-43%)：126筆
+持股在高點平均浮盈+27.4%、之後平均再跌-18.5%、中位數23天才出場，80筆要從自己的高點
+回落20%以上才出。慢的集中在**chip_momentum/trust_momentum/atr_breakout/
+candlestick_pattern**這四支(15~25%移動停損，中位27天、離高點-22~-25%才出場)，
+trend_following(跌破20日線，8天、-8.6%)反而最快。
+
+**已採用**：這四支新增`ma_break_stop`/`ma_break_period`/`ma_break_slow_period`參數
+(程式碼預設關閉，`config.json`四支都設`true`/20/60)——收盤跌破20日均線，或20日均線跌破
+60日均線就出場，**站上均線後才啟動**(`armed`：持有期間收盤至少站上過一次才算，進場
+當下已在均線下方的部位——例如看漲反轉型態、外資買超——不會隔天就被洗掉)。判斷共用
+`stocks.indicators.ma_break_condition()`/`ma_break_label()`。只適用現行的出場分支
+(atr_breakout的pct/atr、chip/trust的volume_alert_scaleout、candlestick的pct/
+structural)，其他research模式不處理。chip/trust是一買配兩賣的scaleout形狀，全倉時遇到
+均線破位會同一天發兩筆SELL(第一筆文字「全部出場」，第二筆「賣出剩餘一半」)——
+`insert_signal_events()`會把連續同方向的第二筆略過不寫進signal_events，所以通知只看到
+第一筆，是既有行為，不是這次新增的問題。
+
+**驗證**：(1)新舊對照：關閉時對六組隨機K棒×各種stop_mode/entry_mode共252組組合，
+逐筆事件(方向/價位/時間/文字)和HEAD版本完全一致；(2)production程式碼經模擬交易管線
+跑出的結果，跟測試用的程式碼複本相同(四支共2298筆、勝率48.4%、十年加總11776)；
+(3)新增tests/test_strategies.py五個測試、tests/test_indicators.py三個測試，373個單元
+測試全過。
+
+**回測結果**(觀察清單十年，含出場後重新進場；單位是每筆報酬百分點加總)：四支合計交易
+1083→2298筆、勝率54%→48%、獲利因子5.67→2.87；這季整體損益-1406→-649左右、高點到出場
+中位數27天→8天、從10/7價位到出場平均跌幅-22%→-11%；十年整體52,057→約38,900(少25%)；
+2026年初空手開始進場4,853→約6,200。**限制很重要**：(1)這些全是樣本內，觀察清單是事後
+挑的；(2)只有一次崩盤；(3)單位加總假設每筆交易資金無限，高估了快出場的代價——模擬
+「同時最多抱8檔、依淨值固定比例配置」的整體帳戶，快出場版本十年報酬沒有比現行差，但
+**最大回落兩者幾乎一樣**(滿倉約-35%，總投入約30%資金才壓得進15%)，也就是說這個改動能
+縮短崩盤時的出場時間、少賠一些，但**不能取代部位大小控制**，使用者2026-12-16決定先不管
+部位大小。
+
+**重算排除清單的副作用**：換了出場方式，這四支的每筆平均報酬/獲利因子都變差(筆數變多、
+每筆變小)，已經重跑`recompute_strategy_selection.py`，27檔裡被排除的(股票,策略)組合
+從67→82組，四支各自被排除的股票數：atr_breakout 5→9、chip_momentum 6→12、
+candlestick_pattern 2→8、trust_momentum 7→7——代表這四支的通知會比以前少，不是壞掉。
+(這次重算同時吃進其他session同一時段改的golden_cross/trend_following設定跟新增資料，
+不是全部都來自這次改動。)
+
+**pull到這個commit後要在每台電腦重跑**`python scripts/recompute_strategy_selection.py`
+(照本檔案最上面的規則，`config.json`的`strategy_params`變了)。

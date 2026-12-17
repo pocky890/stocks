@@ -139,3 +139,33 @@ def test_build_today_bar_falls_back_to_ticks_when_kbars_unavailable(conn):
     bar = build_today_bar(client, conn, "2330")
 
     assert bar["volume"] == 100
+
+
+def test_build_today_bar_rejects_implausibly_low_tick_volume_given_baseline(conn):
+    # 2026-09-01發現：kbars()失敗、退回tick累加時，如果當天連線大範圍不穩，tick累加
+    # 量能可能離譜偏低(3189/6640實際案例只有官方真實量能的0.2%/0.17%)。有近20日均量
+    # 這個基準可以比較的話，應該要抓出這種離譜異常，回傳None(退回只用歷史資料，寧可
+    # 這次評估先跳過，也不要拿失真的量能誤判「量能條件不成立」卡住整天)。
+    # 用13:00(接近收盤，交易時間幾乎已經過完)+近20日均量100萬股當基準，tick累加只有
+    # 500股，遠低於「預期量能*5%」的門檻，該被判定不可信。
+    now = datetime.now().replace(hour=13, minute=0, second=0, microsecond=0)
+    db.insert_bars_5min(conn, [make_tick("2330", now, 100.0)])  # volume=100，改到下面組合成500
+    db.insert_bars_5min(conn, [Bar(symbol="2330", ts=now + timedelta(minutes=1), open=100.0, high=100.0, low=100.0, close=100.0, volume=400)])
+    client = FakeKbarsClient({})
+
+    bar = build_today_bar(client, conn, "2330", recent_avg_volume=1_000_000, now=now)
+
+    assert bar is None, "tick累加量能遠低於預期基準，應判定不可信、跳過這次評估"
+
+
+def test_build_today_bar_accepts_low_tick_volume_early_in_day_without_baseline_violation(conn):
+    # 對照組：開盤沒多久，量能本來就該遠低於全天均量，不該被誤判成「離譜異常」。
+    # 09:05(開盤5分鐘，只佔全天270分鐘交易時間的1.9%)+近20日均量100萬股，
+    # 預期量能約18500股，tick累加有20000股(略高於預期)，不該被拒絕。
+    now = datetime.now().replace(hour=9, minute=5, second=0, microsecond=0)
+    db.insert_bars_5min(conn, [Bar(symbol="2330", ts=now, open=100.0, high=100.0, low=100.0, close=100.0, volume=20_000)])
+    client = FakeKbarsClient({})
+
+    bar = build_today_bar(client, conn, "2330", recent_avg_volume=1_000_000, now=now)
+
+    assert bar is not None and bar["volume"] == 20_000, "開盤沒多久量能本來就低，不該被誤判成資料失真"

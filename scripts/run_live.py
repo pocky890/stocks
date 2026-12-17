@@ -1,6 +1,7 @@
 """盤中即時5分K訊號監控主迴圈。平日08:55由Windows排程任務(TWStocks-RunLive)自動啟動，
 也可以手動執行/Ctrl+C停止。連線走Shioaji模擬模式（報價/K棒是真實市場資料，只有下單/
-成交是模擬帳本，這個系統本來就不下單）。"""
+成交是模擬帳本，這個系統本來就不下單）。策略訊號只在收盤前(CLOSE_CHECK_HHMM)評估並
+通知一次，盤中不推播。"""
 import sys
 import time
 from dataclasses import replace
@@ -28,7 +29,6 @@ from stocks.db import (
     fetch_institutional_flows,
     find_last_entry_event,
     fetch_monthly_revenue,
-    fetch_signal_events,
     fetch_watchlist,
     get_disabled_strategies,
     init_db,
@@ -42,8 +42,6 @@ from stocks.notifier import (
     RUN_LIVE_HEARTBEAT_KEY,
     notify_connectivity,
     notify_ex_dividend_today,
-    notify_reminder,
-    notify_resolved,
     notify_symbol_signals,
     run_with_crash_alert,
 )
@@ -56,12 +54,10 @@ from stocks.strategies import STRATEGY_REGISTRY
 # 跟真正的10日均線是兩個不同的數字(曾經導致通知內容自相矛盾：訊號說「跌破10日均線」，
 # 趨勢那行卻說「站上10日線」)。chip_momentum/trust_momentum/long_swing則是需要
 # foreign_net/trust_net(三大法人日資料，只有日線join得到)，餵5分K會直接優雅降級回傳
-# 空清單。這7個NOTIFIABLE_STRATEGIES因此都改成用「歷史日線(已接上三大法人資料)+今天
-# 累積到目前的partial日K」重新評估(見build_daily_bars_with_today)。2026-08-14使用者要求
-# 盤中一旦觸發就立即通知(不等收盤前才檢查)，改成每個5分K tick都重新檢查一次全觀察清單，
-# 不限制同一天同一檔同一策略只能通知一次——如果股價來回穿越觸發條件，一天可能收到同一
-# 策略好幾次通知，這是刻意選擇的行為(run_batch.py收盤後對觀察清單股票不再重複評估這幾個
-# 策略，避免收盤後又跟盤中的通知重複)。
+# 空清單。NOTIFIABLE_STRATEGIES因此都用「歷史日線(已接上三大法人資料)+今天累積到
+# 目前的partial日K」評估(見build_daily_bars_with_today)，只在CLOSE_CHECK_HHMM那一次
+# 評估並通知(盤中不評估、不推播，見該常數說明)。run_batch.py收盤後對觀察清單股票不再
+# 重複評估這幾個策略，避免跟收盤前這次通知重複。
 DAILY_CONCEPT_STRATEGIES = NOTIFIABLE_STRATEGIES
 INTRADAY_STRATEGIES = set(STRATEGY_REGISTRY) - DAILY_CONCEPT_STRATEGIES  # 日線尺度檢查要跳過的集合
 
@@ -72,28 +68,15 @@ INTRADAY_STRATEGIES = set(STRATEGY_REGISTRY) - DAILY_CONCEPT_STRATEGIES  # 日�
 # chip_momentum/trust_momentum/long_swing需要foreign_net(只有日線join到三大法人資料)，
 # 餵5分K會直接優雅降級回傳空清單，也不該留在這裡跑。5分K即時迴圈只留price_alert：它是
 # 「有沒有跨過某個固定價格」，跟granularity無關，任何頻率算都是同一個意思，是唯一真正
-# 適合5分K即時評估的策略。其他NOTIFIABLE_STRATEGIES正確的評估路徑是下面每個tick都跑一次
-# 的日線尺度檢查，純指標訊號(ma_crossover/rsi/macd/...)則是run_batch.py/dashboard分析裡
-# 用真正的日K。
+# 適合5分K即時評估的策略。其他NOTIFIABLE_STRATEGIES正確的評估路徑是CLOSE_CHECK_HHMM
+# 那次日線尺度檢查，純指標訊號(ma_crossover/rsi/macd/...)則是run_batch.py/dashboard
+# 分析裡用真正的日K。
 INTRADAY_LIVE_STRATEGIES = {"price_alert"}
 
-# 2026-08-26使用者發現：candlestick_pattern盤中每5分鐘用「還沒收完的partial K棒」重新
-# 判斷型態，早上partial K棒看起來成立的型態，收盤前價格繼續變動很可能就不成立了(K線型態
-# 是整根K棒收完後才確定的形狀，不像均線交叉/突破那種「有沒有穿越過某個水準」的事實型
-# 判斷，partial資料一樣可靠)。改成只在REMINDER_CHECK_HHMM(13:20，離收盤剩10分鐘，K棒
-# 形狀幾乎定案)評估一次，不再逐5分鐘重複判斷——見下面REMINDER_CHECK_HHMM那個if區塊。
-# 這支策略的25%移動停損也一併延後到13:20才檢查：停損純粹比價格，盤中隨時偵測理論上更好
-# (拖到13:20才發現已跌破停損，虧損會多放大幾小時)，但停損邏輯目前跟型態判斷寫在同一個
-# evaluate()函式裡，拆開會讓策略程式碼複雜不少，使用者2026-08-26權衡後接受這個代價換取
-# 實作簡單。
-DEFERRED_TO_CLOSE_STRATEGIES = {"candlestick_pattern"}
-
-# 2026-08-14使用者要求：盤中觸發的通知不代表使用者當下就會照做(可能沒看到/決定先觀望)，
-# 系統本身也沒有真的下單、不知道使用者實際上有沒有處理——所以13:20固定再檢查一次「今天
-# 通知過的訊號，現在的方向是不是還一樣」(BUY:現價還在觸發價之上；SELL:現價還在觸發價
-# 之下)，還一樣就代表狀況沒解除，額外提醒一次，避免使用者忘記處理。這跟前面的即時檢查是
-# 兩件獨立的事：即時檢查負責「發現新訊號」，這裡負責「提醒還沒處理的舊訊號」。
-REMINDER_CHECK_HHMM = "13:20"
+# 2026-12-16使用者要求：盤中訊號不要再即時推播(partial K棒盤中來回穿越觸發線太雜)，
+# 全部NOTIFIABLE_STRATEGIES改成只在這個時間(離收盤剩10分鐘，K棒形狀幾乎定案)評估一次，
+# 有新觸發的訊號就通知，一天最多一次。
+CLOSE_CHECK_HHMM = "13:20"
 
 
 def sleep_until(target: datetime) -> None:
@@ -116,7 +99,29 @@ def build_today_partial_bar(rows) -> dict | None:
     }
 
 
-def build_today_bar(client, conn, symbol: str) -> dict | None:
+# 2026-09-01發現：2026-08-19那次修法(kbars()優先、tick累加當備援)沒有完全根治問題——
+# 遇到當天Shioaji連線大範圍不穩(不是單一次重連，是整天反覆斷線)時，連kbars()查詢本身
+# 也頻繁失敗，逼系統整天都在用已知不可靠的tick累加備援。實際案例：3189景碩/6640均華
+# 當天tick累加量能分別只有官方真實量能的0.2%/0.17%，導致trend_following的「量能>均量」
+# 整天判斷為False、訊號從未生成，收盤後用官方資料重新評估才發現訊號其實成立。
+# MIN_TODAY_VOLUME_RATIO：tick累加量能低於「20日均量*今天已經過的交易時間佔比」的
+# 這個比例，就視為斷線漏接ticks造成失真，不可信。5%留了20倍安全邊際——正常盤中量能
+# 分布本來就不均勻(開盤/收盤量大)，這個門檻只用來抓3189/6640這種500倍量級的離譜異常，
+# 不會誤判單純「今天量縮」的正常情況。
+MIN_TODAY_VOLUME_RATIO = 0.05
+
+
+def _expected_volume_so_far(recent_avg_volume: float, now: datetime, open_time="09:00", close_time="13:30") -> float:
+    open_hour, open_minute = (int(x) for x in open_time.split(":"))
+    close_hour, close_minute = (int(x) for x in close_time.split(":"))
+    open_dt = now.replace(hour=open_hour, minute=open_minute, second=0, microsecond=0)
+    close_dt = now.replace(hour=close_hour, minute=close_minute, second=0, microsecond=0)
+    total_minutes = (close_dt - open_dt).total_seconds() / 60
+    elapsed_minutes = max(0.0, min((now - open_dt).total_seconds() / 60, total_minutes))
+    return recent_avg_volume * elapsed_minutes / total_minutes
+
+
+def build_today_bar(client, conn, symbol: str, recent_avg_volume: float | None = None, now: datetime | None = None) -> dict | None:
     """建立「今天到目前為止」的partial日K，成交量優先用Shioaji的kbars()查詢(伺服器端
     算好的官方累計量)，不用我們自己的tick訂閱累加——2026-08-19發現breakout/trend_
     following這類要求「成交量>N倍均量」的策略，只要當天訂閱中途斷線重連過一次(這個
@@ -124,7 +129,12 @@ def build_today_bar(client, conn, symbol: str) -> dict | None:
     可能只有官方數字的1/300~1/500(3450聯鈞/6187萬潤兩個實際案例)，遠低於門檻，導致
     量能濾網整天不成立、訊號從未生成過，收盤後用官方資料重跑才會發現訊號其實在。
     kbars()查詢失敗/逾時(見shioaji_client.fetch_today_kbars本身的try/except)時，退回
-    原本的tick累加partial K，不能讓整支股票的評估直接中斷。"""
+    原本的tick累加partial K，不能讓整支股票的評估直接中斷。
+
+    recent_avg_volume(近20日均量，不含今天)給的話，會對tick累加備援的結果做一次
+    合理性檢查(見上面MIN_TODAY_VOLUME_RATIO)——離譜偏低就回傳None(退回只用歷史資料，
+    不含今天)，寧可這次評估先跳過，也不要拿失真的量能誤判「量能條件不成立」卡住整天。
+    kbars()查詢成功時的官方資料一律信任，不做這個檢查。"""
     kbars = client.fetch_today_kbars([symbol]).get(symbol)
     if kbars:
         return {
@@ -134,7 +144,13 @@ def build_today_bar(client, conn, symbol: str) -> dict | None:
             "close": kbars[-1].close,
             "volume": sum(b.volume for b in kbars),
         }
-    return build_today_partial_bar(fetch_bars_5min_today(conn, symbol))
+    partial = build_today_partial_bar(fetch_bars_5min_today(conn, symbol))
+    if partial is None or not recent_avg_volume:
+        return partial
+    expected = _expected_volume_so_far(recent_avg_volume, now or datetime.now())
+    if expected > 0 and partial["volume"] < expected * MIN_TODAY_VOLUME_RATIO:
+        return None
+    return partial
 
 
 def todays_cash_dividend(conn, symbol: str, today) -> float:
@@ -176,7 +192,8 @@ def build_daily_bars_with_today(conn, symbol: str, client) -> pd.DataFrame:
                 history.loc[today_mask, col] += dividend_addback
         return history
 
-    today_bar = build_today_bar(client, conn, symbol)
+    recent_avg_volume = history["volume"].tail(20).mean() if not history.empty else None
+    today_bar = build_today_bar(client, conn, symbol, recent_avg_volume)
     if today_bar is None:
         return history
     if dividend_addback:
@@ -230,10 +247,6 @@ def main():
     print(f"已訂閱 {len(watchlist)} 檔即時報價")
 
     was_connected = True
-    # 同一個(股票,策略)今天已經推播過的最後一個方向——同方向重複觸發時用來壓下重複通知
-    # (見下面迴圈裡的說明)。跟signal_events本身無關，純粹是這次程式執行(一天一次)期間的
-    # 記憶，程式重啟(例如連線中斷後重跑)就會重新歸零，這是可接受的行為。
-    notified_direction_today: dict[tuple[str, str], Direction] = {}
     for bucket_end in market_hour_boundaries(datetime.now().date()):
         if bucket_end < datetime.now():
             continue  # 程式是盤中才啟動的，跳過已經過去的邊界
@@ -271,19 +284,16 @@ def main():
                 notify_symbol_signals(config, symbol, symbol_names.get(symbol, ""), new_events, daily_bars, ex_dividend_dates)
                 print(f"  {symbol} {bucket_end.strftime('%H:%M')} 觸發 {len(new_events)} 個訊號")
 
-        # 2026-08-14使用者確認：NOTIFIABLE_STRATEGIES(日線尺度)改成每個5分K tick都檢查
-        # 全觀察清單一次(不看new_bars，即使某檔這一格沒有成交也照樣檢查)，觸發就立即通知，
-        # 不等13:20。**2026-08-17使用者改口**：股價在觸發價附近來回，同一個(股票,策略)同一
-        # 個方向會每5分鐘一直重複通知，太吵——改成同一個(股票,策略)同一天同一個方向最多
-        # 通知一次(用notified_direction_today記住)，之後同方向再觸發只寫signal_events不
-        # 推播，直到13:20的notify_reminder再提醒一次「還沒解除」，等於單一策略一天最多兩次
-        # 通知。但方向真的翻轉(BUY→SELL或反之)代表「該出場/進場了」，是新的動作方向、不是
-        # 重複雜訊，還是要立即通知，不受這個節流影響。
+        if bucket_end.strftime("%H:%M") != CLOSE_CHECK_HHMM:
+            continue
+
+        # NOTIFIABLE_STRATEGIES(日線尺度)只在收盤前這一次評估整個觀察清單(不看new_bars，
+        # 即使某檔這個時段沒有成交也照樣檢查)，有新觸發的訊號就通知。
         now = datetime.now()
         for symbol in watchlist:
             with connect(config.db_path) as conn:
                 daily_bars_with_today = build_daily_bars_with_today(conn, symbol, client)
-                skip = INTRADAY_STRATEGIES | DEFERRED_TO_CLOSE_STRATEGIES | set(get_disabled_strategies(conn, symbol))
+                skip = INTRADAY_STRATEGIES | set(get_disabled_strategies(conn, symbol))
                 raw_events = evaluate_all(
                     symbol, daily_bars_with_today, config.strategy_params, tier=Tier.REALTIME, skip_strategies=skip
                 )
@@ -305,13 +315,7 @@ def main():
                     or e.strategy in CIRCUIT_BREAKER_EXEMPT_STRATEGIES
                     or not is_buy_suppressed(symbol, industry_codes, circuit_breaker_state, daily_bars_with_today, config.circuit_breaker_own_ma_period)
                 ]
-                # 同一個(股票,策略)如果今天已經推播過同一個方向，這次先不推播(避免價格在
-                # 觸發線附近來回時每5分鐘轟炸)——但方向真的翻轉(BUY→SELL或反之)代表新的
-                # 動作方向，還是要立即推播，不受這個節流影響。
-                to_notify = [
-                    e for e in circuit_allowed_events if notified_direction_today.get((symbol, e.strategy)) != e.direction
-                ]
-            if to_notify:
+            if circuit_allowed_events:
                 with connect(config.db_path) as conn:
                     daily_bars = bars_to_dataframe(fetch_bars_daily(conn, symbol), ts_field="date")
                     ex_dividend_dates = {r["ex_date"] for r in fetch_ex_dividend_schedule(conn, symbol)}
@@ -319,123 +323,21 @@ def main():
                     # 還沒關閉時先查好，只查SELL用到的策略。
                     entry_events = {
                         e.strategy: find_last_entry_event(conn, symbol, e.strategy)
-                        for e in to_notify
+                        for e in circuit_allowed_events
                         if e.direction == Direction.SELL
                     }
                 notify_symbol_signals(
-                    config, symbol, symbol_names.get(symbol, ""), to_notify, daily_bars, ex_dividend_dates, entry_events
+                    config,
+                    symbol,
+                    symbol_names.get(symbol, ""),
+                    circuit_allowed_events,
+                    daily_bars,
+                    ex_dividend_dates,
+                    entry_events,
                 )
-                for e in to_notify:
-                    notified_direction_today[(symbol, e.strategy)] = e.direction
-                print(f"  {symbol} {bucket_end.strftime('%H:%M')} 觸發 {len(to_notify)} 個訊號(日線)")
-            if circuit_allowed_events and not to_notify:
-                print(f"  {symbol} {bucket_end.strftime('%H:%M')} 觸發 {len(circuit_allowed_events)} 個訊號(日線)，同方向今天已通知過(只記錄不推播，13:20再提醒)")
+                print(f"  {symbol} {bucket_end.strftime('%H:%M')} 觸發 {len(circuit_allowed_events)} 個訊號(收盤前)")
             if new_events and not circuit_allowed_events:
-                print(f"  {symbol} {bucket_end.strftime('%H:%M')} 觸發 {len(new_events)} 個訊號(日線)，全部被產業斷路器擋下(只記錄不推播)")
-
-        if bucket_end.strftime("%H:%M") == REMINDER_CHECK_HHMM:
-            today_str = now.date().isoformat()
-            for symbol in watchlist:
-                with connect(config.db_path) as conn:
-                    todays_rows = [
-                        r
-                        for r in fetch_signal_events(conn, symbol=symbol, limit=500)
-                        if r["ts"].startswith(today_str) and r["strategy"] in NOTIFIABLE_STRATEGIES
-                    ]
-                    # 同一個策略今天可能已經觸發過幾次(BUY/SELL來回)，只看最後一次的方向
-                    # 才代表「現在」該提醒什麼，不是每一次舊觸發都各提醒一遍。
-                    latest_per_strategy = {}
-                    for r in sorted(todays_rows, key=lambda r: r["ts"]):
-                        latest_per_strategy[r["strategy"]] = r
-                    daily_bars_with_today = build_daily_bars_with_today(conn, symbol, client)
-                    ex_dividend_dates = {r["ex_date"] for r in fetch_ex_dividend_schedule(conn, symbol)}
-                if not latest_per_strategy or daily_bars_with_today.empty:
-                    continue
-                current_price = daily_bars_with_today["close"].iloc[-1]
-                still_price_valid = [
-                    r
-                    for r in latest_per_strategy.values()
-                    if (r["direction"] == Direction.BUY.value and current_price >= r["price"])
-                    or (r["direction"] == Direction.SELL.value and current_price <= r["price"])
-                ]
-                # 2026-08-20使用者發現：方向已經反轉(BUY跌破了/SELL回升了)的那些原本會被
-                # 上面那段濾掉、完全沒有任何通知，使用者只能靠「沒收到提醒」自己猜已經
-                # 解除——這裡明確標出「已解除」的那些，另外發一則通知(見notify_resolved)。
-                still_valid_strategies = {r["strategy"] for r in still_price_valid}
-                resolved = [r for r in latest_per_strategy.values() if r["strategy"] not in still_valid_strategies]
-                # 斷路器也要擋這裡：不然BUY通知當下被斷路器擋掉不推播，13:20卻又直接讀
-                # signal_events把同一筆補發出去，等於繞過斷路器(2026-08-16使用者確認
-                # 要修這個漏洞)。SELL永遠不擋，跟即時檢查那邊的規則一致。這個篩選只套用在
-                # 「還沒解除」的提醒上——「已解除」是告知一個已發生狀況的後續，跟斷路器
-                # 要不要擋新的BUY動作訊號是不同性質，不適用同一套規則。
-                still_valid = [
-                    r
-                    for r in still_price_valid
-                    if r["direction"] != Direction.BUY.value
-                    or r["strategy"] in CIRCUIT_BREAKER_EXEMPT_STRATEGIES
-                    or not is_buy_suppressed(
-                        symbol, industry_codes, circuit_breaker_state, daily_bars_with_today, config.circuit_breaker_own_ma_period
-                    )
-                ]
-                if still_valid or resolved:
-                    with connect(config.db_path) as conn:
-                        entry_events = {
-                            r["strategy"]: find_last_entry_event(conn, symbol, r["strategy"])
-                            for r in still_valid + resolved
-                            if r["direction"] == Direction.SELL.value
-                        }
-                if still_valid:
-                    notify_reminder(
-                        config, symbol, symbol_names.get(symbol, ""), still_valid, current_price, ex_dividend_dates, entry_events
-                    )
-                    print(f"  {symbol} {bucket_end.strftime('%H:%M')} 提醒 {len(still_valid)} 個尚未解除的訊號")
-                if resolved:
-                    notify_resolved(config, symbol, symbol_names.get(symbol, ""), resolved, current_price, entry_events)
-                    print(f"  {symbol} {bucket_end.strftime('%H:%M')} 通知 {len(resolved)} 個已解除的訊號")
-
-        if bucket_end.strftime("%H:%M") == REMINDER_CHECK_HHMM and DEFERRED_TO_CLOSE_STRATEGIES:
-            # DEFERRED_TO_CLOSE_STRATEGIES(見該常數說明)在這裡才第一次評估——刻意放在上面
-            # 「提醒還沒解除的舊訊號」那個迴圈之後執行：這裡新寫入的signal_events如果放在
-            # 前面，會被上面那個迴圈的todays_rows查詢(篩NOTIFIABLE_STRATEGIES，candlestick_
-            # pattern也算在內)誤抓進去，變成同一筆訊號被notify_symbol_signals跟
-            # notify_reminder各通知一次。
-            for symbol in watchlist:
-                with connect(config.db_path) as conn:
-                    daily_bars_with_today = build_daily_bars_with_today(conn, symbol, client)
-                    skip = (set(STRATEGY_REGISTRY) - DEFERRED_TO_CLOSE_STRATEGIES) | set(get_disabled_strategies(conn, symbol))
-                    raw_events = evaluate_all(
-                        symbol, daily_bars_with_today, config.strategy_params, tier=Tier.REALTIME, skip_strategies=skip
-                    )
-                    events = [replace(e, ts=now) for e in raw_events if e.ts.date() == now.date()]
-                    new_events = insert_signal_events(conn, events)
-                    circuit_allowed_events = [
-                        e
-                        for e in new_events
-                        if e.direction != Direction.BUY
-                        or e.strategy in CIRCUIT_BREAKER_EXEMPT_STRATEGIES
-                        or not is_buy_suppressed(
-                            symbol, industry_codes, circuit_breaker_state, daily_bars_with_today, config.circuit_breaker_own_ma_period
-                        )
-                    ]
-                if circuit_allowed_events:
-                    with connect(config.db_path) as conn:
-                        daily_bars = bars_to_dataframe(fetch_bars_daily(conn, symbol), ts_field="date")
-                        ex_dividend_dates = {r["ex_date"] for r in fetch_ex_dividend_schedule(conn, symbol)}
-                        entry_events = {
-                            e.strategy: find_last_entry_event(conn, symbol, e.strategy)
-                            for e in circuit_allowed_events
-                            if e.direction == Direction.SELL
-                        }
-                    notify_symbol_signals(
-                        config,
-                        symbol,
-                        symbol_names.get(symbol, ""),
-                        circuit_allowed_events,
-                        daily_bars,
-                        ex_dividend_dates,
-                        entry_events,
-                    )
-                    print(f"  {symbol} {bucket_end.strftime('%H:%M')} 觸發 {len(circuit_allowed_events)} 個訊號(收盤前才評估)")
+                print(f"  {symbol} {bucket_end.strftime('%H:%M')} 觸發 {len(new_events)} 個訊號(收盤前)，全部被產業斷路器擋下(只記錄不推播)")
 
     client.disconnect()
     print("收盤，連線已關閉")

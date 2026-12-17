@@ -1,6 +1,6 @@
 import pandas as pd
 
-from stocks.indicators import atr, rolling_avg_volume, sma, weekly_trend_confirmed
+from stocks.indicators import atr, ma_break_condition, ma_break_label, rolling_avg_volume, sma, weekly_trend_confirmed
 from stocks.models import Direction, SignalEvent
 
 
@@ -15,6 +15,8 @@ class ATRBreakoutStrategy:
 
     出場條件：
     1. 跌破25%移動停損(stop_pct)
+    2. 收盤跌破20日均線，或20日均線跌破60日均線(ma_break_stop)——站上均線後才啟動，
+       進場時已在均線下方不會立刻出場；只適用stop_mode=pct/atr
 
     支援模式(回測用)：
     - stop_mode="atr"：N倍ATR移動停損
@@ -76,6 +78,9 @@ class ATRBreakoutStrategy:
         # revenue_growth_min_pct(現行:0.0)。缺資料時當NaN，一律當作「未知不擋」。
         # 見scripts/backtest_revenue_growth_filter.py。預設False，未啟用。
         revenue_growth_min_pct = params.get("revenue_growth_min_pct", 0.0)
+        ma_break_stop = params.get("ma_break_stop", False)  # 均線破位出場，見class docstring
+        ma_break_period = params.get("ma_break_period", 20)
+        ma_break_slow_period = params.get("ma_break_slow_period", None)
 
         close = bars["close"]
         donchian_upper = bars["high"].rolling(window=donchian_period).max().shift(1)
@@ -207,6 +212,14 @@ class ATRBreakoutStrategy:
 
         stop_label = f"{stop_pct * 100:.0f}%移動停損" if stop_mode == "pct" else "ATR移動停損"
 
+        ma_below_arr = (
+            ma_break_condition(close, ma_break_period, ma_break_slow_period).to_numpy()
+            if ma_break_stop
+            else pd.Series(False, index=index).to_numpy()
+        )
+        ma_break_text = ma_break_label(ma_break_period, ma_break_slow_period)
+        armed = False  # 持有期間收盤站上過均線才啟動均線破位出場
+
         events: list[SignalEvent] = []
         in_position = False
         stop = None
@@ -217,10 +230,16 @@ class ATRBreakoutStrategy:
             c = close_arr[i]
 
             if in_position:
+                if not ma_below_arr[i]:
+                    armed = True
                 if c < stop:
                     events.append(
                         SignalEvent(symbol, self.name, Direction.SELL, c, t, f"跌破{stop_label} {stop:.2f}")
                     )
+                    in_position = False
+                    stop = None
+                elif armed and ma_below_arr[i]:
+                    events.append(SignalEvent(symbol, self.name, Direction.SELL, c, t, f"均線破位停損({ma_break_text})"))
                     in_position = False
                     stop = None
                 else:
@@ -231,5 +250,6 @@ class ATRBreakoutStrategy:
                     SignalEvent(symbol, self.name, Direction.BUY, c, t, f"創{donchian_period}日新高突破，{stop_label} {stop:.2f}")
                 )
                 in_position = True
+                armed = not ma_below_arr[i]
 
         return events

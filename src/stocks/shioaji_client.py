@@ -185,9 +185,15 @@ class ShioajiClient:
         return result
 
     def subscribe_ticks(self, symbols: list[str], on_tick) -> None:
-        """on_tick(symbol: str, ts: datetime, price: float, volume: int) -- 呼叫端
+        """on_tick(symbol: str, ts: datetime, price: float, total_volume: int) -- 呼叫端
         (bar_aggregator.BarAggregator.on_tick就是這個形狀)不需要知道shioaji的
         TickSTKv1物件長什麼樣子。
+
+        2026-09-09發現：原本傳的是tick.volume(這一筆成交的單筆量)，交給呼叫端自己
+        累加——只要漏接一筆tick，那筆的量就永遠消失，對成交清淡的股票影響可以大到
+        只剩官方量能的零點幾%(見bar_aggregator.BarAggregator的說明)。改傳
+        tick.total_volume(交易所自己算好的「今天累計到目前為止」總量)，讓呼叫端改用
+        前後兩個時間點的total_volume相減，漏接的空窗不會拖累之後的計算。
 
         單一symbol訂閱失敗(例如Shioaji合約資料還沒載入完成、或這支股票當天暫停交易)
         跳過繼續訂閱下一檔——2026-08-20發現：原本任何一檔查不到合約就會讓KeyError直接
@@ -203,7 +209,7 @@ class ShioajiClient:
 
         @self.api.on_tick_stk_v1()
         def _callback(tick):
-            on_tick(tick.code, tick.datetime, float(tick.close), int(tick.volume))
+            on_tick(tick.code, tick.datetime, float(tick.close), int(tick.total_volume))
 
         for symbol in symbols:
 

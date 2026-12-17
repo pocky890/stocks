@@ -80,3 +80,28 @@ def test_stochastic_kd_matches_hand_computed_values():
     assert d.iloc[2] == pytest.approx(50.0)
     assert d.iloc[3] == pytest.approx(62.5)  # 0.5*50 + 0.5*75
     assert d.iloc[5] == pytest.approx(78.125)
+
+
+def test_ma_break_condition_flags_close_below_fast_ma_and_ignores_warmup():
+    from stocks.indicators import ma_break_condition
+
+    close = pd.Series([10, 10, 10, 12, 8])
+    result = ma_break_condition(close, period=3)
+    assert list(result) == [False, False, False, False, True], "均線還算不出來的前兩根不能當成破位"
+
+
+def test_ma_break_condition_with_slow_period_also_flags_death_cross_while_close_is_above_fast_ma():
+    from stocks.indicators import ma_break_condition
+
+    # 最後一根收盤13.7站在2日均線(13.6)之上，只看收盤跌破均線不算破位；但2日均線已經
+    # 跌到4日均線之下(多頭排列瓦解)，有給slow_period就要算破位。
+    close = pd.Series([10, 11, 12, 13, 14, 13.9, 13.8, 13.7, 13.6, 13.5, 13.7])
+    assert not ma_break_condition(close, 2).iloc[-1]
+    assert ma_break_condition(close, 2, 4).iloc[-1]
+
+
+def test_ma_break_label_describes_both_conditions():
+    from stocks.indicators import ma_break_label
+
+    assert ma_break_label(20) == "收盤跌破20日均線"
+    assert ma_break_label(20, 60) == "收盤跌破20日均線，或20日均線跌破60日均線"
