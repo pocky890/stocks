@@ -1360,8 +1360,8 @@ tick累加——只要漏接任何一筆tick(連線短暫延遲、reconnect空�
 - 拿掉的東西：每tick評估、`notified_direction_today`同方向節流、13:20的
   `notify_reminder`/`notify_resolved`區塊、`DEFERRED_TO_CLOSE_STRATEGIES`(candlestick_
   pattern原本獨立延後到13:20，現在跟其他策略一起，不需要特例)。`notifier.py`的
-  `notify_reminder`/`notify_resolved`函式跟`tests/test_notifier.py`對應測試還留著，
-  `run_live.py`已經不再呼叫它們。
+  `notify_reminder`/`notify_resolved`函式跟`tests/test_notifier.py`對應測試已經一併
+  刪除(沒有人呼叫了)。
 
 **已知風險(單次評估的代價)**：13:20這一格如果剛好Shioaji斷線(`ensure_connected()`
 失敗)、或`run_live.py`在13:20之後才啟動(開機太晚)，當天就完全沒有策略通知——
